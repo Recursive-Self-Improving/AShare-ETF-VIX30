@@ -1,6 +1,8 @@
 """Rebuild the offline graphs and comparison CSV from the three per-market ledgers."""
 import csv
+import json
 import math
+from pathlib import Path
 
 
 MARKETS = ('ho', '159915', '588000')
@@ -33,24 +35,15 @@ def chart(path, title, rows, series):
         y = height * (1 - i * step / top)
         ticks.append(f'<span class="tick" style="top:{100*y/height:.2f}%">{i*step:g}%</span>')
         grid.append(f'<path d="M0,{y:.2f}H1000"/>')
-    for key, label, color, dashed in series:
-        legend.append(f'<span><i style="border-color:{color};border-top-style:{"dashed" if dashed else "solid"}"></i>{label}</span>')
-        points = []
-        previous = False
-        for i, row in enumerate(rows):
-            if not row.get(key):
-                previous = False
-                continue
-            x = 1000 * i / (len(rows) - 1) if len(rows) > 1 else 500
-            y = height * (1 - float(row[key]) / top)
-            # Zero-length segment + round cap draws even a lone valid session between two gaps.
-            points.append(f'{"L" if previous else "M"}{x:.2f},{y:.2f}' + ('' if previous else 'h0'))
-            previous = True
+    for i, (_, label, color, dashed) in enumerate(series):
+        legend.append(f'<button type="button" data-series="{i}" aria-pressed="false">'
+                      f'<i style="border-color:{color};border-top-style:{"dashed" if dashed else "solid"}"></i>'
+                      f'{label}</button>')
         dash = ' stroke-dasharray="4 3"' if dashed else ''
-        lines.append(f'<path stroke="{color}"{dash} d="{"".join(points)}"/>')
-    nlabels = min(4, len(rows))
-    axis = ''.join('<span>' + rows[round(i*(len(rows)-1)/max(1,nlabels-1))]['trade_date'] + '</span>'
-                   for i in range(nlabels))
+        lines.append(f'<path stroke="{color}"{dash}/>')
+    data = [[row['trade_date'], *(row.get(key) or None for key, *_ in series)] for row in rows]
+    payload = json.dumps({'top': top, 'rows': data}, separators=(',', ':')).replace('<', r'\u003c')
+    script = Path(__file__).with_name('vix_chart.js').read_text(encoding='utf-8')
     note = '期权日结算价 · 年化百分比 · 横轴按交易日排列；无有效30天值时断线，不补值。'
     if not peak:
         note = '本区间没有可计算的30天读数。' + note
@@ -59,16 +52,32 @@ def chart(path, title, rows, series):
 <style>
 :root{{color-scheme:light dark}}body{{font:14px/1.45 system-ui,sans-serif;color:var(--foreground,#293847);margin:0}}
 @media(prefers-color-scheme:dark){{body{{color:var(--foreground,#e0e5ea)}}}}
-h1{{font-size:18px;margin:0 0 6px}}.legend{{display:flex;flex-wrap:wrap;gap:4px 16px;margin-bottom:16px}}
+h1{{font-size:18px;margin:0 0 6px}}.controls{{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:16px}}
+button{{font:inherit;color:inherit;background:transparent;border:1px solid GrayText;border-radius:4px;padding:2px 8px;cursor:pointer}}
+button[aria-pressed="true"]{{background:Highlight;color:HighlightText}}button:disabled{{opacity:.5;cursor:default}}
 i{{display:inline-block;width:18px;border:0;border-top-width:2px;margin:0 5px 3px 0}}
-.plot{{position:relative;margin:0 4px 0 42px;height:{height}px}}svg{{width:100%;height:{height}px;overflow:visible}}
-path{{fill:none;vector-effect:non-scaling-stroke}}.tick{{position:absolute;right:calc(100% + 5px);transform:translateY(-50%)}}
+.plot{{position:relative;margin:0 4px 0 42px;height:{height}px;cursor:crosshair;touch-action:pan-y;user-select:none}}
+svg{{display:block;width:100%;height:100%;overflow:visible}}
+path{{fill:none;vector-effect:non-scaling-stroke}}.tick{{position:absolute;right:calc(100% + 5px);transform:translateY(-50%);pointer-events:none}}
 .tick,.axis,.note{{font-size:11px;color:var(--muted-foreground,inherit)}}.axis{{display:flex;justify-content:space-between;margin:8px 0 0 42px;gap:2px}}
 .note{{font-size:12px;margin:6px 0 0}}
-</style></head><body><h1>{title}</h1><div class="legend">{''.join(legend)}</div>
+.crosshair,.selection,.tooltip{{position:absolute;pointer-events:none}}
+.crosshair{{inset-block:0;border-left:1px dashed currentColor}}
+.selection{{inset-block:0;background:Highlight;opacity:.24}}
+.tooltip{{top:8px;max-width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid GrayText;
+border-radius:4px;background:Canvas;color:CanvasText;font-size:12px}}
+</style></head><body><h1>{title}</h1>
+<div class="controls" role="group" aria-label="图表控制">
+<button type="button" data-series="all" aria-pressed="true">全部曲线</button>{''.join(legend)}
+<button type="button" class="reset" disabled>重置缩放</button></div>
 <div class="plot">{''.join(ticks)}<svg viewBox="0 0 1000 {height}" preserveAspectRatio="none" role="img" aria-label="{title}，无值的交易日断线">
-<g stroke="currentColor" opacity=".18">{''.join(grid)}</g><g stroke-width="1.7" stroke-linecap="round">{''.join(lines)}</g></svg></div>
-<div class="axis">{axis}</div><p class="note">{note}</p></body></html>\n''', encoding='utf-8')
+<g stroke="currentColor" opacity=".18">{''.join(grid)}</g><g class="series" stroke-width="1.7" stroke-linecap="round">{''.join(lines)}</g></svg>
+<div class="selection" hidden></div><div class="crosshair" hidden></div><div class="tooltip" hidden></div></div>
+<div class="axis"></div><p class="note">{note}</p>
+<p class="note">在图内横向拖动缩放日期区间；悬停查看日期和值；点击图例只显示该曲线。</p>
+<noscript>此图表需要启用 JavaScript。</noscript>
+<script type="application/json" id="chart-data">{payload}</script>
+<script>{script}</script></body></html>\n''', encoding='utf-8')
 
 
 def write_reports(directory, ledgers):
