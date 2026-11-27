@@ -17,11 +17,13 @@ python3 update_vix30.py --start 2000-01-01   # 从可用的最早一日回填至
 
 按品种、交易日合并，不用新切片覆盖整段历史；重复运行不会添加重复日期。交易日不由 HO 决定。三只 ETF 对照表取各自日期的并集；某个指标算不出就留空，六项都无值的日期不写入对照表。分市场 `*_vix30_daily.csv` 保留缺失原因以及最近实际期限的辅助列。休市、上市前不生成数值；不跨日填充或做期限外推。上游晚发的日期可用 `--start/--end` 重取。成功取得数据后同步更新两份 HTML、CSV、ETF 原始标准化链和 `etf_volatility_bundle.zip`。
 
-### 以后接 GitHub Actions / Pages
+### GitHub Actions / Pages
 
-入口只执行一次：从仓库根目录运行 `python3 update_vix30.py`，完成后退出，不安装本机任务，也不提交或推送文件。将来如使用 GitHub Actions，定时表达式 `5 0 * * *` 对应每天 00:05 UTC（北京时间 08:05）；workflow 在 checkout 后运行同一命令即可。任务可能延迟；漏跑的日期可用上面的起止日期补算。
+`Update data` 每天 00:05 UTC（北京时间 08:05）运行 `python3 update_vix30.py`，也可在 Actions 手动运行。仅将有变动的历史数据和报表提交到默认分支，不提交本地 ZIP。若部分数据源失败，已成功合并的市场仍会提交并发布，更新任务会标记为失败。定时任务可能延迟；漏跑日期可用上面的起止日期补算。
 
-GitHub 托管的 runner 是临时环境，后续 workflow 需要保存更新后的历史文件，否则下一次 checkout 拿不到增量。`three_markets_vix30.html` 是独立静态页，发布到 Pages 的目录时可将它复制为 `index.html`。本仓库不自动开启调度或发布。
+首次在仓库的 **Settings → Pages → Build and deployment** 中将 **Source** 设为 **GitHub Actions**，然后在默认分支手动运行 **Deploy GitHub Pages**。此后，定时更新提交数据时会直接调用发布流程；`master` 上的报表变动也会触发发布。若分支保护禁止 Actions 直接推送，更新任务将无法保存历史。
+
+Pages 根路径展示三只 ETF 图表；`ho_vix30.html` 是 HO 图表，`three_markets_vix30.csv` 是 ETF 对照数据。
 
 ## 能回到哪一天
 
