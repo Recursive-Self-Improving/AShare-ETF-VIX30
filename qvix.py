@@ -46,11 +46,12 @@ def strip_variance(book, strikes, fwd, growth, *, strict_floor):
     return (total if 0 < total < math.inf else None), len(points)
 
 
-def estimate(asof, books, rate_pct):
+def estimate(asof, books, rate_pct, *, variance_strip=strip_variance):
     """One ETF, one local Shanghai timestamp, real expiry dates and per-contract marks (yuan/unit).
 
     `books[expiry][strike]['C'|'P']` may be missing. Keep listed expiries even if no price is
-    available: never jump over an unpriceable front month. Return a percentage and its diagnostics.
+    available: never jump over an unpriceable front month. An experimental variance_strip gets
+    the forward from the original quotes; it cannot change parity, the rate, or tenor selection.
     """
     day = asof.date()
     row = {'trade_date': day, 'shibor_1m_pct': rate_pct}
@@ -72,7 +73,7 @@ def estimate(asof, books, rate_pct):
         strikes = sorted(book)
         _, fwd = parity_forward(book, strikes, growth)
         total, count = ((None, 0) if fwd is None else
-                        strip_variance(book, strikes, fwd, growth, strict_floor=True))
+                        variance_strip(book, strikes, fwd, growth, strict_floor=True))
         row[label + '_expiry'] = expiry
         row[label + '_strikes'] = count
         nodes.append((days, total))
