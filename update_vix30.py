@@ -28,7 +28,7 @@ LISTED = {'ho': ho_vix30.LISTED, **etf_vix30.LISTING_DATES}
 BUNDLE = 'etf_volatility_bundle.zip'
 REPORTS = ('three_markets_vix30.csv', 'three_markets_vix30.html', 'ho_vix30.html')
 SOURCES = ('README.md', 'ho_vix30.py', 'fetch_chinext.py', 'fetch_star50.py', 'etf_vix30.py',
-           'vix_reports.py', 'update_vix30.py')
+           'vix_reports.py', 'vix_chart.js', 'update_vix30.py')
 
 
 def ledger_name(market):
