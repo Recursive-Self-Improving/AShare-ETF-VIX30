@@ -21,14 +21,14 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 import etf_vix30
 import ho_vix30
 from fetch_chinext import coverage_path
-from vix_reports import METRICS, write_reports
+from vix_reports import write_reports
 
 ROOT = Path(__file__).resolve().parent
 LISTED = {'ho': ho_vix30.LISTED, **etf_vix30.LISTING_DATES}
 BUNDLE = 'etf_volatility_bundle.zip'
 REPORTS = ('three_markets_vix30.csv', 'three_markets_vix30.html', 'ho_vix30.html')
 SOURCES = ('README.md', 'ho_vix30.py', 'fetch_chinext.py', 'fetch_sse_etf.py', 'etf_vix30.py',
-           'vix_reports.py', 'vix_chart.js', 'update_vix30.py')
+           'qvix.py', 'qvix_snapshots.py', 'qvix_compare.py', 'vix_reports.py', 'vix_chart.js', 'update_vix30.py')
 
 
 def ledger_name(market):
@@ -84,8 +84,21 @@ def merge_slice(old_path, new_path, output, days, *, check_counts):
             raise ValueError(f'{new_path}: 合约行数与逐日统计不一致')
 
 
+def text_record(fields, row):
+    return {k: str(row[k]) if row.get(k) is not None else '' for k in fields}
+
+
+def write_ledger(path, fields, table):
+    with path.open('w', encoding='utf-8-sig', newline='') as data:
+        writer = csv.DictWriter(data, fields)
+        writer.writeheader()
+        writer.writerows(table[d] for d in sorted(table))
+
+
 def merge_market(market, first, end, table, rates, cache, slices, stage):
     fields = ho_vix30.FIELDS if market == 'ho' else etf_vix30.DAILY_FIELDS
+    readings = (('vix30_pct', 'near_atm_iv30_pct', 'nearest_term_vix_pct', 'nearest_term_atm_iv_pct')
+                if market == 'ho' else ('qvix_estimate_pct',))
     chain = slices / f'{market}_chain.csv.gz'
     incoming = (ho_vix30.fetch_days(first, end, rates, cache) if market == 'ho'
                 else etf_vix30.fetch_days(market, first, end, rates, chain))
@@ -96,11 +109,10 @@ def merge_market(market, first, end, table, rates, cache, slices, stage):
         if not first <= day <= end or day.isoformat() in accepted:
             raise ValueError(f'{market}: 数据源日期越界或重复 {day}')
         day = day.isoformat()
-        record = {k: str(row[k]) if row.get(k) is not None else '' for k in fields}
+        record = text_record(fields, row)
         previous = table.get(day, {})
         # A failed / partial download must not erase an already published observation.
-        lost_reading = any(previous.get(k) and not record[k]
-                           for k in (*METRICS, 'nearest_term_vix_pct', 'nearest_term_atm_iv_pct'))
+        lost_reading = any(previous.get(k) and not record[k] for k in readings)
         lost_chain = int(previous.get('standard_contracts') or 0) > 0 and not int(record.get('standard_contracts') or 0)
         if lost_reading or lost_chain:
             keep += 1
@@ -118,10 +130,7 @@ def merge_market(market, first, end, table, rates, cache, slices, stage):
                 coverage = coverage_path(chain)
                 merge_slice(ROOT / coverage.name, coverage, stage / coverage.name, counts, check_counts=False)
     table.update(accepted)
-    with (stage / ledger_name(market)).open('w', encoding='utf-8-sig', newline='') as data:
-        writer = csv.DictWriter(data, fields)
-        writer.writeheader()
-        writer.writerows(table[d] for d in sorted(table))
+    write_ledger(stage / ledger_name(market), fields, table)
     return True
 
 
@@ -137,6 +146,29 @@ def build_bundle(stage):
             info.compress_type = ZIP_STORED if name.endswith('.gz') else ZIP_DEFLATED
             with path.open('rb') as source, bundle.open(info, 'w') as dest:
                 shutil.copyfileobj(source, dest)
+
+
+def publish(stage, tables):
+    write_reports(stage, tables)
+    build_bundle(stage)
+    for path in sorted((p for p in stage.iterdir() if p.is_file()), key=lambda p: p.name == BUNDLE):
+        dest = ROOT / path.name
+        if not dest.is_file() or not filecmp.cmp(path, dest, shallow=False):
+            path.replace(dest)
+
+
+def rebuild_from_chains(stage):
+    """Recompute all ETF ledgers from dated inputs offline; never infer ETF sessions from HO."""
+    tables = {'ho': load_ledger(ROOT / ledger_name('ho'))}
+    for market, first in etf_vix30.LISTING_DATES.items():
+        ledger = ledger_name(market)
+        rates = etf_vix30.sessions(ROOT / ledger, first, None)
+        rows = etf_vix30.chain_days(market, ROOT / f'{market}_chain.csv.gz', first, date.max, rates, rates)
+        table = {str(row['trade_date']): text_record(etf_vix30.DAILY_FIELDS, row) for row in rows}
+        write_ledger(stage / ledger, etf_vix30.DAILY_FIELDS, table)
+        tables[market] = table
+    publish(stage, tables)
+    print('已从本地期权链重算三只 ETF 的 QVIX 收盘估计、对照表、图表和下载包。')
 
 
 def update(start, end, cache, stage):
@@ -184,13 +216,7 @@ def update(start, end, cache, stage):
                 path.replace(stage / path.name)
             changed = True
     if changed:
-        write_reports(stage, tables)
-        build_bundle(stage)
-        outputs = sorted((p for p in stage.iterdir() if p.is_file()), key=lambda p: p.name == BUNDLE)
-        for path in outputs:
-            dest = ROOT / path.name
-            if not dest.is_file() or not filecmp.cmp(path, dest, shallow=False):
-                path.replace(dest)
+        publish(stage, tables)
         print('已合并逐日 CSV、期权链，重建 HTML 和下载包。')
     else:
         print('无新取得的交易日；历史文件未改动。')
@@ -201,16 +227,19 @@ def main():
     yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--start', type=date.fromisoformat, help='含此日；默认只算 --end 指定的一天')
-    parser.add_argument('--end', type=date.fromisoformat, default=yesterday, help='含此日；默认 UTC 昨天')
+    parser.add_argument('--end', type=date.fromisoformat, help='含此日；默认 UTC 昨天')
+    parser.add_argument('--from-chains', action='store_true', help='离线重算仓库内三只 ETF 的全部历史，不抓取行情')
     parser.add_argument('--ho-cache', type=Path, default=Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache'))
                         / 'ashare-etf-vix' / 'ho', help='中金所月包和交易参数缓存路径')
     args = parser.parse_args()
-    start = args.start or args.end
-    if start > args.end or args.end > datetime.now(timezone.utc).date():
+    if args.from_chains and (args.start or args.end):
+        parser.error('--from-chains 重算全部本地历史，不能与日期范围一起使用')
+    end = args.end or yesterday
+    start = args.start or end
+    if start > end or end > datetime.now(timezone.utc).date():
         parser.error('需要 start <= end <= UTC 今天')
-    if start != args.end:
+    if start != end:
         logging.basicConfig(level=logging.INFO, format='%(message)s')
-    args.ho_cache.mkdir(parents=True, exist_ok=True)
     # Same lock for manual and scheduled runs, regardless of cache configuration.
     lock = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -219,7 +248,11 @@ def main():
         except BlockingIOError:
             parser.exit(1, '此仓库已有更新任务运行。\n')
         with TemporaryDirectory(dir=ROOT, prefix='.vix30-') as tmp:
-            return update(start, args.end, args.ho_cache, Path(tmp))
+            if args.from_chains:
+                rebuild_from_chains(Path(tmp))
+                return 0
+            args.ho_cache.mkdir(parents=True, exist_ok=True)
+            return update(start, end, args.ho_cache, Path(tmp))
     finally:
         os.close(lock)
 

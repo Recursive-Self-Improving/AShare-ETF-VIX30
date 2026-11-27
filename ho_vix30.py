@@ -30,6 +30,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
 
+from qvix import parity_forward, strip_variance
+
 CFFEX = 'http://www.cffex.com.cn/sj'
 RATES = 'https://datacenter-web.eastmoney.com/api/data/v1/get'
 HO = re.compile(r'HO(\d{4})-([CP])-(\d+(?:\.\d+)?)')
@@ -194,42 +196,14 @@ def atm_total_variance(fwd, strike, undiscounted_otm):
 def term(book, days, rate_pct):
     """Return strip and near-ATM total variances independently, plus the number of strip strikes."""
     strikes = sorted(book)
-    paired = [k for k in strikes if 'C' in book[k] and 'P' in book[k]]
-    if not paired:
-        return None, None, 0
-    star = min(paired, key=lambda k: abs(book[k]['C'] - book[k]['P']))
-    growth = 1 + rate_pct * days / 36000  # flat 1M Shibor, simple ACT/360; equals exp(rT)
-    fwd = star + growth * (book[star]['C'] - book[star]['P'])
-    if fwd <= 0:
+    growth = 1 + rate_pct * days / 36000
+    star, fwd = parity_forward(book, strikes, growth)
+    if fwd is None:
         return None, None, 0
     otm = book[star]['C' if star >= fwd else 'P']
     atm = atm_total_variance(fwd, star, growth * otm)
-    k0 = max((k for k in strikes if k <= fwd), default=None)
-    if k0 is None or k0 not in paired:
-        return None, atm, 0
-    points = []
-    for k in strikes:
-        if k == k0:
-            q = (book[k]['C'] + book[k]['P']) / 2
-        else:
-            q = book[k].get('P' if k < k0 else 'C')
-        if q is not None:
-            points.append((k, q))
-    if not points[0][0] < k0 < points[-1][0]:
-        return None, atm, len(points)
-    terms = []
-    for i, (k, q) in enumerate(points):
-        if i == 0:
-            dk = points[1][0] - k
-        elif i == len(points) - 1:
-            dk = k - points[-2][0]
-        else:
-            dk = (points[i+1][0] - points[i-1][0]) / 2
-        terms.append(dk * q / (k * k))
-    total = 2 * growth * math.fsum(terms) - (fwd / k0 - 1) ** 2
-    if not math.isfinite(total) or total <= 0:
-        return None, atm, len(points)
-    return total, atm, len(points)
+    total, count = strip_variance(book, strikes, fwd, growth, strict_floor=False)
+    return total, atm, count
 
 
 def annual_pct(total, days):

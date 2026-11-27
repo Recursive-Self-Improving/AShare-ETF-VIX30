@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download standard SSE 510050 or 588000 option settlements. Python 3.10+, stdlib only.
+"""Download standard SSE 510050 or 588000 option settlements and closes. Python 3.10+, stdlib only.
 
 Only trading codes with marker M are eligible; zero expiry-day settlements are
 excluded. For 510050, dated SSE snapshots bound the standard terms of contracts
@@ -47,7 +47,7 @@ ACTIONS_URL = 'https://fundf10.eastmoney.com/fhsp_510050.html'
 RECORD = struct.Struct('<IffffIIf')
 MEMBER = re.compile(r'8#([0-9]{8})\.day')
 SYMBOL = re.compile(r'(510050|588000)([CP])([0-9]{4})([A-Z])([0-9]{5})')
-HEADER = ('trade_date', 'expiry', 'strike', 'cp', 'settle', 'contract_code')
+HEADER = ('trade_date', 'expiry', 'strike', 'cp', 'settle', 'contract_code', 'close')
 
 
 def as_date(yyyymmdd):
@@ -322,8 +322,8 @@ def chain(etf, archive, calendar, members, requested, metadata, listings, cutoff
         preceding = max((day for day, codes in manifest.items()
                          if day < first_seen and code not in codes), default=0)
         member = members.get(code)
-        prices = [(row[0], row[7]) for row in RECORD.iter_unpack(archive.read(member))] if member else []
-        dates = {day for day, _ in prices}
+        prices = [(row[0], row[4], row[7]) for row in RECORD.iter_unpack(archive.read(member))] if member else []
+        dates = {day for day, _, _ in prices}
         if len(dates) != len(prices) or any(day > expiry for day in dates):
             raise ValueError(f'TDX lifecycle does not match SSE expiry/calendar: {code}, expiry {expiry}')
         # Records can precede the first sampled disclosure. If the first
@@ -333,7 +333,7 @@ def chain(etf, archive, calendar, members, requested, metadata, listings, cutoff
                  bisect.bisect_left(requested, opening))
         stop = bisect.bisect_left(requested, min(expiry, cutoff))
         bad.update(day for day in requested[begin:stop] if day not in dates)
-        for day, settle in prices:
+        for day, close, settle in prices:
             if day >= cutoff:
                 continue  # The archive is keyed by security ID, which survives adjustment.
             if day in observed and day < expiry:
@@ -351,7 +351,8 @@ def chain(etf, archive, calendar, members, requested, metadata, listings, cutoff
                 continue
             if day < expiry and day <= horizons.get(month, 0):
                 active.setdefault(day, set()).add(month)
-            rows.append((day, expiry, f'{int(strike) / 1000:.3f}', cp, price, code))
+            close_price = f'{close:.4f}' if math.isfinite(close) and close > 0 else ''
+            rows.append((day, expiry, f'{int(strike) / 1000:.3f}', cp, price, code, close_price))
     for month, manifest in checks.items():
         for day, expected in manifest.items():
             if expected != observed[day].get(month, set()):
@@ -409,8 +410,8 @@ def write_chain(path, rows):
                 with io.TextIOWrapper(compressed, encoding='ascii', newline='') as text:
                     out = csv.writer(text, lineterminator='\n')
                     out.writerow(HEADER)
-                    out.writerows((as_date(day), as_date(expiry), strike, cp, settle, code)
-                                  for day, expiry, strike, cp, settle, code in rows)
+                    out.writerows((as_date(day), as_date(expiry), strike, cp, settle, code, close)
+                                  for day, expiry, strike, cp, settle, code, close in rows)
             binary.close()
             tmp.replace(path)
         finally:
