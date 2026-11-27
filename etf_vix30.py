@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""用 ETF 标准合约收盘价独立复算期权论坛 QVIX 的日收盘估计（年化 %），不读取论坛指数。
+"""用 ETF 标准合约收盘价独立复算 QVIX，并用结算价复算旧版固定 30 天类 VIX（年化 %）。
 
 python3 etf_vix30.py 510050 --chain 510050_chain.csv.gz --out /tmp/50.csv
-日期 YYYY-MM-DD，cp=C/P，strike、close 单位为元/份。无 close 不用 settle 替代。
+日期 YYYY-MM-DD，cp=C/P，strike、close、settle 单位为元/份，两套价格不互补。
 --reference 只读同日 1M Shibor；默认取本 ETF 的逐日表。计算约定、误差核验见 README。
 """
 import argparse
@@ -17,10 +17,10 @@ from pathlib import Path
 import fetch_chinext
 import fetch_sse_etf
 from fetch_chinext import coverage_path
-from qvix import CLOSE, estimate
+from qvix import CLOSE, estimate, parity_forward, strip_variance
 
 LISTING_DATES = {'159915': fetch_chinext.LISTED, **fetch_sse_etf.LISTING_DATES}
-DAILY_FIELDS = ('etf', 'trade_date', 'qvix_estimate_pct', 'status', 'short_expiry', 'long_expiry',
+DAILY_FIELDS = ('etf', 'trade_date', 'qvix_estimate_pct', 'legacy_vix30_pct', 'status', 'short_expiry', 'long_expiry',
                 'short_strikes', 'long_strikes', 'shibor_1m_pct', 'standard_contracts', 'missing_in_used_terms')
 
 
@@ -37,14 +37,15 @@ def sessions(path, start, end):
     return result
 
 
-def read_chain(path, start, end):
+def read_chain(path, start, end, *, settlements=None):
     # Exchange expiries, not expiry guesses based on calendar month or futures.
     books = {}
     contracts = Counter()
     opener = gzip.open if path.suffix == '.gz' else open
     with opener(path, 'rt', encoding='utf-8-sig', newline='') as f:
         reader = csv.DictReader(f)
-        if 'close' not in (reader.fieldnames or ()):
+        fields = reader.fieldnames or ()
+        if 'close' not in fields and (settlements is None or 'settle' not in fields):
             raise ValueError(f'{path}: 缺少 close 列；不能用结算价复算 QVIX 收盘')
         for row in reader:
             day = date.fromisoformat(row['trade_date'])
@@ -54,7 +55,8 @@ def read_chain(path, start, end):
             if expiry < day:
                 raise ValueError(f'{day}: 合约 {row["contract_code"]} 已到期')
             k, cp = float(row['strike']), row['cp']
-            q = float(row['close']) if row['close'] else None
+            close = row.get('close')
+            q = float(close) if close else None
             if cp not in ('C', 'P') or not 0 < k < math.inf or (q is not None and not 0 < q < math.inf):
                 raise ValueError(f'无效标准合约行情: {row}')
             pair = books.setdefault(day, {}).setdefault(expiry, {}).setdefault(k, {})
@@ -62,6 +64,12 @@ def read_chain(path, start, end):
                 raise ValueError(f'{day}/{expiry}/{k}/{cp}: 重复档位，请核对标的及调整合约')
             pair[cp] = q
             contracts[day] += 1
+            if settlements is not None and (raw := row.get('settle')):
+                settle = float(raw)
+                if not 0 < settle < math.inf:
+                    raise ValueError(f'无效标准合约结算价: {row}')
+                pair = settlements.setdefault(day, {}).setdefault(expiry, {}).setdefault(k, {})
+                pair[cp] = settle
     return books, contracts
 
 
@@ -74,8 +82,52 @@ def listed_strips(path):
     return result
 
 
+def _settlement_vix30(day, books, listed, rate):
+    """Pre-QVIX fixed 30 calendar days: strict bracket, but K0 may equal F."""
+    if rate is None or not books:
+        return None
+    short, long = 0, math.inf
+    short_expiry = long_expiry = None
+    for expiry in books.keys() | listed.keys():
+        days = (expiry - day).days
+        if days == 30:
+            short = long = days
+            short_expiry = long_expiry = expiry
+            break
+        if short < days < 30:
+            short, short_expiry = days, expiry
+        if 30 < days < long:
+            long, long_expiry = days, expiry
+    if short_expiry is None or long_expiry is None:
+        return None
+
+    def total_variance(expiry, days):
+        book = books.get(expiry)
+        if not book:
+            return None
+        strikes = sorted(book)
+        growth = 1 + rate * days / 36000  # Same-day 1M Shibor, simple ACT/360.
+        _, fwd = parity_forward(book, strikes, growth)
+        if fwd is None:
+            return None
+        total, _ = strip_variance(book, strikes, fwd, growth, strict_floor=False)
+        return total
+
+    total = total_variance(short_expiry, short)
+    if total is None:
+        return None
+    if short != long:
+        upper = total_variance(long_expiry, long)
+        if upper is None:
+            return None
+        weight = (long - 30) / (long - short)
+        total = weight * total + (1 - weight) * upper
+    return round(100 * math.sqrt(365 * total / 30), 5)
+
+
 def chain_days(etf, chain, start, end, rates, days=()):
-    books, counts = read_chain(chain, start, end)
+    settlements = {}
+    books, counts = read_chain(chain, start, end, settlements=settlements)
     coverage = coverage_path(chain)
     listed = listed_strips(coverage) if etf == '159915' and coverage.is_file() else {}
     sessions = set(days) | books.keys() | {day for day in listed if start <= day <= end}
@@ -84,7 +136,11 @@ def chain_days(etf, chain, start, end, rates, days=()):
         expected = listed.get(day, {})
         for expiry in expected:
             strip.setdefault(expiry, {})  # Don't skip over a wholly missing maturity.
-        row = estimate(datetime.combine(day, CLOSE), strip, rates.get(day))
+        rate = rates.get(day)
+        row = estimate(datetime.combine(day, CLOSE), strip, rate)
+        legacy = _settlement_vix30(day, settlements.get(day, {}), expected, rate)
+        if legacy is not None:
+            row['legacy_vix30_pct'] = legacy
         used = {row[key] for key in ('short_expiry', 'long_expiry') if key in row}
         if used and used <= expected.keys():
             gaps = [expected[e] - sum(q is not None for pair in strip[e].values() for q in pair.values())

@@ -32,7 +32,9 @@ class HistoryTests(unittest.TestCase):
 
     def test_comparison_uses_only_independent_etf_estimates_and_dates(self):
         first, empty, last, ho_day = '2016-01-04', '2023-01-05', '2023-01-06', '2023-01-09'
-        fifty = {first: {'trade_date': first, 'qvix_estimate_pct': '18.9'},
+        old_only = '2023-01-04'
+        fifty = {first: {'trade_date': first, 'qvix_estimate_pct': '18.9', 'legacy_vix30_pct': '18.4'},
+                 old_only: {'trade_date': old_only, 'legacy_vix30_pct': '20.1'},
                  empty: {'trade_date': empty, 'status': 'insufficient_chain'}}
         etf = {last: {'trade_date': last, 'qvix_estimate_pct': '19.2', 'status': 'front_gt_30d'}}
         ho = {ho_day: {'trade_date': ho_day, 'vix30_pct': '33'}}
@@ -41,9 +43,10 @@ class HistoryTests(unittest.TestCase):
             write_reports(root, {'ho': ho, '510050': fifty, '159915': etf, '588000': {}})
             with (root / 'three_markets_vix30.csv').open(encoding='utf-8-sig', newline='') as f:
                 rows = list(csv.DictReader(f))
-            self.assertEqual([r['trade_date'] for r in rows], [first, last])
-            self.assertEqual((rows[0]['510050_qvix_estimate_pct'], rows[0]['159915_qvix_estimate_pct']), ('18.9', ''))
-            self.assertEqual((rows[1]['510050_qvix_estimate_pct'], rows[1]['159915_qvix_estimate_pct']), ('', '19.2'))
+            self.assertEqual([r['trade_date'] for r in rows], [first, old_only, last])
+            self.assertEqual([(r['510050_legacy_vix30_pct'], r['510050_qvix_estimate_pct'],
+                               r['159915_qvix_estimate_pct']) for r in rows],
+                             [('18.4', '18.9', ''), ('20.1', '', ''), ('', '', '19.2')])
 
     def test_sse_chain_keeps_standard_settlements_and_closes_across_an_adjustment(self):
         from fetch_sse_etf import write_chain

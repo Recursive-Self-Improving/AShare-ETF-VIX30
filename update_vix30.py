@@ -98,7 +98,7 @@ def write_ledger(path, fields, table):
 def merge_market(market, first, end, table, rates, cache, slices, stage):
     fields = ho_vix30.FIELDS if market == 'ho' else etf_vix30.DAILY_FIELDS
     readings = (('vix30_pct', 'near_atm_iv30_pct', 'nearest_term_vix_pct', 'nearest_term_atm_iv_pct')
-                if market == 'ho' else ('qvix_estimate_pct',))
+                if market == 'ho' else ('qvix_estimate_pct', 'legacy_vix30_pct'))
     chain = slices / f'{market}_chain.csv.gz'
     incoming = (ho_vix30.fetch_days(first, end, rates, cache) if market == 'ho'
                 else etf_vix30.fetch_days(market, first, end, rates, chain))
