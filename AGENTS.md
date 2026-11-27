@@ -7,3 +7,5 @@
 - A push authenticated with `GITHUB_TOKEN` does not trigger the Pages `push` workflow. The updater calls the reusable Pages workflow after a successful push, and Pages checks out the default branch rather than the updater's original SHA.
 - OptBBS `k.csv` and AKShare `observations.csv` are the same reference lineage. The first OHLC column (zero-based) is 1 for 50ETF, 71 for CYB, 83 for KCB. Validate paired closes; never train on or fill from that feed. Synchronized index snapshots are required for intraday OHLC.
 - In Tongdaxin's 32-byte ETF option bar the OHLC close at byte 16 is distinct from settlement at byte 28. Retain both and leave absent closes blank.
+- QVIX strike experiments fix the parity forward from observed contracts before changing the integration grid. Score on common dates and report missing coverage; interior interpolation and tail extrapolation can move errors in opposite directions.
+- OptBBS minute CSVs have clock times plus blank chart-axis rows, not trade dates. Do not date historical values from download time or match them to daily closes by price. A post-close batch of Sina quotes is not an atomic close snapshot.
