@@ -41,6 +41,7 @@ RISK = 'SSE_ZQPZ_YSP_GGQQZSXT_YSHQ_QQFXZB_DATE_L'
 PREINFO = 'SSE_ZQPZ_YSP_GGQQZSXT_XXPL_DRHY_SEARCH_L'
 LISTED = 'SSE_ZQPZ_YSP_OPTZSXT_ADJUST_INFO_HYXG_SEARCH_L'
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'fetch_star50'
+LISTING_DATE = date(2023, 6, 5)
 RECORD = struct.Struct('<IffffIIf')
 MEMBER = re.compile(r'8#([0-9]{8})\.day')
 SYMBOL = re.compile(r'588000([CP])([0-9]{4})([A-Z])([0-9]{5})')
@@ -181,28 +182,55 @@ def archive_calendar(archive):
 def snapshots(calendar, single_session, start, end):
     requested = calendar[bisect.bisect_left(calendar, ymd(start)):bisect.bisect_right(calendar, ymd(end))]
     if not requested:
-        raise ValueError('no SSE trading sessions in requested range')
+        return [], {}, {}
     selected = {requested[0], requested[-1]}
     listing_days = set()
+    fallback_days = {requested[-1]}
     for month in {str(day)[2:6] for day in requested}:
         index = bisect.bisect_left(calendar, ymd(nominal_expiry(month)))
         if index < len(calendar) and requested[0] <= calendar[index] <= requested[-1]:
             # Expiring options are absent from the risk release on expiry itself.
             selected.add(calendar[index - 1])
+            fallback_days.add(calendar[index - 1])
             # A strike can be added on expiry itself (波动加挂), so neither
             # the expiry-eve nor expiry-day risk release contains it.
             if calendar[index] in single_session:
                 listing_days.add(calendar[index])
     selected = sorted(map(as_date, selected))
     listing_days = sorted(map(as_date, listing_days))
+    def optional(fetch, day):
+        try:
+            return fetch(day)
+        except (OSError, ValueError) as error:
+            print(f'Skipping unavailable SSE metadata for {day}: {error}', file=sys.stderr)
+            return None
+
+    def available(pool, fetch, days):
+        return {day: data for day, data in zip(days, pool.map(lambda day: optional(fetch, day), days))
+                if data is not None}
+
     with ThreadPoolExecutor(max_workers=3) as pool:
-        metadata = dict(zip(selected, pool.map(risk_snapshot, selected)))
-        listings = dict(zip(listing_days, pool.map(expiry_day_listings, listing_days)))
+        metadata = available(pool, risk_snapshot, selected)
+        fallback = sorted({as_date(calendar[bisect.bisect_left(calendar, day) - 1])
+                           for day in fallback_days if as_date(day) not in metadata
+                           and calendar[bisect.bisect_left(calendar, day) - 1] >= requested[0]}
+                          - set(selected))
+        metadata.update(available(pool, risk_snapshot, fallback))
+        listings = available(pool, expiry_day_listings, listing_days)
     return requested, metadata, listings
 
 
 def chain(archive, calendar, members, requested, metadata, listings):
     contracts = {}
+    checks = {}
+    for day, snapshot in sorted(metadata.items()):
+        day_code = ymd(day)
+        strips = {}
+        for code, fields in snapshot.items():
+            if fields[2] == 'M':
+                strips.setdefault(fields[1], set()).add(code)
+        for month, codes in strips.items():
+            checks.setdefault(month, {})[day_code] = codes
     for snapshot in (*metadata.values(), *listings.values()):
         for code, fields in snapshot.items():
             if contracts.setdefault(code, fields) != fields:
@@ -215,72 +243,111 @@ def chain(archive, calendar, members, requested, metadata, listings):
         if index < len(calendar):
             expiries[month] = calendar[index]
     if pending := months - expiries.keys():
-        expiries.update((month, ymd(expiry)) for month, expiry in future_expiries(pending).items() if month in pending)
+        try:
+            expiries.update((month, ymd(expiry))
+                            for month, expiry in future_expiries(pending).items() if month in pending)
+        except (OSError, ValueError) as error:
+            print(f'Skipping unavailable SSE maturities: {error}', file=sys.stderr)
 
-    observed = {ymd(day): set() for day in metadata}
-    rows = []
     first, last = requested[0], requested[-1]
+    bad = set()
+    rows = []
     zeros = 0
+    active = {}
+    observed = {ymd(day): {} for day in metadata}
+    horizons = {month: max(manifest) for month, manifest in checks.items()}
     for code, (cp, month, _, strike) in standard.items():
+        if month not in expiries:
+            continue
         expiry = expiries[month]
-        prices = [(row[0], row[7]) for row in RECORD.iter_unpack(archive.read(members[code]))]
-        dates = [day for day, _ in prices]
-        if (not dates or dates != sorted(set(dates)) or dates[-1] != min(expiry, calendar[-1])):
+        # The last disclosure without this listed contract bounds a potentially
+        # missing opening segment; expiry-only listings do not affect live strips.
+        manifest = checks.get(month, {})
+        first_seen = next((day for day, codes in manifest.items() if code in codes), expiry)
+        preceding = max((day for day, codes in manifest.items()
+                         if day < first_seen and code not in codes), default=0)
+        member = members.get(code)
+        prices = [(row[0], row[7]) for row in RECORD.iter_unpack(archive.read(member))] if member else []
+        dates = {day for day, _ in prices}
+        if len(dates) != len(prices) or any(day > expiry for day in dates):
             raise ValueError(f'TDX lifecycle does not match SSE expiry/calendar: {code}, expiry {expiry}')
-        if dates != calendar[bisect.bisect_left(calendar, dates[0]):bisect.bisect_right(calendar, dates[-1])]:
-            raise ValueError(f'TDX contract has missing sessions: {code}')
+        # Records can precede the first sampled disclosure. If the first
+        # disclosure predates that first bar, its listing date is not known.
+        opening = min(dates, default=expiry)
+        begin = (bisect.bisect_right(requested, preceding) if opening > first_seen else
+                 bisect.bisect_left(requested, opening))
+        stop = bisect.bisect_left(requested, expiry)
+        bad.update(day for day in requested[begin:stop] if day not in dates)
         for day, settle in prices:
-            if day in observed:
-                observed[day].add(code)
+            if day in observed and day < expiry:
+                observed[day].setdefault(month, set()).add(code)
             if not first <= day <= last:
                 continue
             if not math.isfinite(settle) or settle < 0:
-                raise ValueError(f'invalid TDX settlement for {code} on {day}: {settle}')
-            # SSE's tick size is 0.0001 yuan; remove binary float32 representation noise.
+                bad.add(day)
+                continue
             price = f'{settle:.4f}'
             if price == '0.0000':
                 if day != expiry:
-                    raise ValueError(f'zero TDX settlement before expiry for {code} on {day}')
+                    bad.add(day)
                 zeros += 1
                 continue
+            if day < expiry and day <= horizons.get(month, 0):
+                active.setdefault(day, set()).add(month)
             rows.append((day, expiry, f'{int(strike) / 1000:.3f}', cp, price, code))
-    for day, snapshot in metadata.items():
-        day_code = ymd(day)
-        expected = {code for code in observed[day_code] if expiries[standard[code][1]] > day_code}
-        actual = {code for code, fields in snapshot.items() if fields[2] == 'M'}
-        if expected != actual:
-            raise ValueError(f'SSE/TDX contract mismatch on {day}: TDX only {sorted(expected - actual)}, SSE only {sorted(actual - expected)}')
-    if {row[0] for row in rows} != set(requested):
-        raise ValueError('one or more requested sessions have no positive 588000 settlement')
-    return sorted(rows), zeros
+    for month, manifest in checks.items():
+        for day, expected in manifest.items():
+            if expected != observed[day].get(month, set()):
+                bad.add(day)
+    for day, actual in observed.items():
+        if actual.keys() - {month for month, manifest in checks.items() if day in manifest}:
+            bad.add(day)
+
+    # SSE lists four live months. After the expiring month becomes unusable
+    # that session has only three; its expiry-day listings are for the chain,
+    # never for the VIX calculation. Do not silently skip any other maturity.
+    expiry_days = {calendar[index] for day in requested
+                   if (index := bisect.bisect_left(calendar, ymd(nominal_expiry(str(day)[2:6]))))
+                   < len(calendar)}
+    accepted = {day for day in requested
+                if day not in bad and len(active.get(day, ())) == (3 if day in expiry_days else 4)}
+    if skipped := set(requested) - accepted:
+        print(f'Skipping {len(skipped)} SSE sessions without verified standard strips '
+              f'({as_date(min(skipped))}..{as_date(max(skipped))})', file=sys.stderr)
+    return sorted(row for row in rows if row[0] in accepted), zeros, sorted(accepted)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--start', required=True, type=date.fromisoformat)
-    parser.add_argument('--end', required=True, type=date.fromisoformat)
-    parser.add_argument('--out', required=True, type=Path)
-    args = parser.parse_args()
-    if args.start > args.end:
-        parser.error('--start must not follow --end')
+def fetch_chain(start, end, out, write_empty=True):
+    start = max(start, LISTING_DATE)
     (CACHE / 'risk').mkdir(parents=True, exist_ok=True)
     (CACHE / 'listing').mkdir(parents=True, exist_ok=True)
     path = CACHE / 'shqqday.zip'
-    if not path.is_file():
-        download(path)
-    weekday_end = args.end - timedelta(days=max(0, args.end.weekday() - 4))
-    with zipfile.ZipFile(path) as archive:
-        calendar, members, single_session = archive_calendar(archive)
-    if calendar[-1] < ymd(weekday_end):
-        download(path)
+    rows, zeros, accepted, metadata, listings = [], 0, [], {}, {}
+    if start <= end:
+        if not path.is_file():
+            download(path)
+        weekday_end = end - timedelta(days=max(0, end.weekday() - 4))
         with zipfile.ZipFile(path) as archive:
             calendar, members, single_session = archive_calendar(archive)
-        if calendar[-1] < ymd(weekday_end):
-            raise ValueError(f'TDX archive ends {as_date(calendar[-1])}, before requested end {args.end}')
-    requested, metadata, listings = snapshots(calendar, single_session, args.start, args.end)
-    with zipfile.ZipFile(path) as archive:
-        rows, zeros = chain(archive, calendar, members, requested, metadata, listings)
-    with tempfile.NamedTemporaryFile(dir=args.out.parent, delete=False) as binary:
+        if calendar[-1] < ymd(weekday_end) and time.time() - path.stat().st_mtime >= 1800:
+            try:
+                download(path)
+            except OSError as error:
+                print(f'Using cached TDX archive through {as_date(calendar[-1])}: {error}', file=sys.stderr)
+            else:
+                with zipfile.ZipFile(path) as archive:
+                    calendar, members, single_session = archive_calendar(archive)
+        requested, metadata, listings = snapshots(calendar, single_session, start, end)
+        if requested:
+            with zipfile.ZipFile(path) as archive:
+                rows, zeros, accepted = chain(archive, calendar, members, requested, metadata, listings)
+    if accepted or write_empty:
+        write_chain(out, rows)
+    return list(map(as_date, accepted)), len(rows), zeros, len(metadata), len(listings)
+
+
+def write_chain(path, rows):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as binary:
         tmp = Path(binary.name)
         try:
             with gzip.GzipFile(filename='', fileobj=binary, mode='wb', mtime=0) as compressed:
@@ -290,12 +357,25 @@ def main():
                     out.writerows((as_date(day), as_date(expiry), strike, cp, settle, code)
                                   for day, expiry, strike, cp, settle, code in rows)
             binary.close()
-            tmp.replace(args.out)
+            tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
-    print(f'{args.out}: {len(rows)} rows, {len(requested)} sessions ({as_date(requested[0])}..'
-          f'{as_date(requested[-1])}), {zeros} zero settlements omitted; '
-          f'{len(metadata)} SSE risk snapshots and {len(listings)} listing releases checked', file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--start', required=True, type=date.fromisoformat)
+    parser.add_argument('--end', required=True, type=date.fromisoformat)
+    parser.add_argument('--out', required=True, type=Path)
+    args = parser.parse_args()
+    if args.start > args.end:
+        parser.error('--start must not follow --end')
+    days, count, zeros, snapshots, listings = fetch_chain(args.start, args.end, args.out, write_empty=False)
+    if not days:
+        parser.error('no verified option sessions in requested dates; output not written')
+    print(f'{args.out}: {count} rows, {len(days)} sessions ({days[0]}..{days[-1]}), '
+          f'{zeros} zero settlements omitted; {snapshots} SSE risk snapshots and '
+          f'{listings} listing releases checked', file=sys.stderr)
 
 
 if __name__ == '__main__':
