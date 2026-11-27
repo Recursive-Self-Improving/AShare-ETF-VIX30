@@ -12,7 +12,7 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.request import urlopen
 
-from vix_reports import chart
+from vix_reports import write_etf_charts
 
 
 RAW_URL = 'http://1.optbbs.com/d/csv/d/k.csv'
@@ -81,19 +81,20 @@ def csv_rows(text, required):
     return rows
 
 
-def load_estimates(text):
-    columns = {market: f'{market}_qvix_estimate_pct' for market in MARKETS}
-    series = {market: Series() for market in MARKETS}
-    for row in csv_rows(text, ('trade_date', *columns.values())):
+def load_estimates(text, fields):
+    by_field = {field: {market: Series() for market in MARKETS} for field in fields}
+    columns = {f'{market}_{field}': series for field, markets in by_field.items()
+               for market, series in markets.items()}
+    for row in csv_rows(text, ('trade_date', *columns)):
         try:
             day = iso_day(row['trade_date'])
         except ValueError:
-            for market in series.values():
-                market.invalid_dates += 1
+            for series in columns.values():
+                series.invalid_dates += 1
             continue
-        for market, col in columns.items():
-            series[market].add(day, (row[col],))
-    return series
+        for col, series in columns.items():
+            series.add(day, (row[col],))
+    return by_field
 
 
 def load_raw(text):
@@ -186,20 +187,22 @@ def compare(left_name, right_name, market, left, right, details):
                               right.status.get(day, 'absent'), None if a is None or b is None else a - b))
 
 
-def write_comparison_chart(path, estimates, published, source):
-    labels = {'510050': ('50ETF', '#379576'), '159915': ('创业板', '#2877a8'), '588000': ('科创板', '#ca6928')}
-    series = []
-    readings = {}
-    for market, (label, color) in labels.items():
-        for name, table, dashed in [('复算', estimates, False), ('论坛', published, True)]:
-            key = market + name
-            series.append((key, f'{label} {name}', color, dashed))
-            if market in table:
-                readings[key] = table[market]
-    days = sorted(set().union(*(s.status for s in readings.values())))
-    rows = [dict(trade_date=day, **{key: s.close(day) for key, s in readings.items()}) for day in days]
-    chart(path, 'QVIX 收盘：期权链复算 vs 期权论坛发布值', rows, series,
-          f'实线：独立复算；虚线：论坛收盘（{source}）。单位：年化 %。按交易日对齐，缺失与冲突不补。')
+def write_comparison_chart(path, estimates_by_field, published, source):
+    market_rows = {}
+    for market in MARKETS:
+        inputs = {field: tables[market] for field, tables in estimates_by_field.items()}
+        if market in published:
+            inputs['forum_close_pct'] = published[market]
+        # Wide CSVs contain empty columns before the younger ETFs exist. Keep all interior gaps.
+        observed = set().union(*(s.quotes for s in inputs.values()))
+        if not observed:
+            market_rows[market] = []
+            continue
+        start, end = min(observed), max(observed)
+        dates = sorted(set().union(*(s.status for s in inputs.values())))
+        market_rows[market] = [dict(trade_date=d, **{key: s.close(d) for key, s in inputs.items()})
+                               for d in dates if start <= d <= end]
+    write_etf_charts(path, market_rows, source)
 
 
 def arguments(argv):
@@ -213,7 +216,7 @@ def arguments(argv):
     parser.add_argument('--offline', action='store_true', help='never fetch a missing local input')
     parser.add_argument('--references-only', action='store_true', help='check source agreement without estimates')
     parser.add_argument('--details', type=Path, help='create a new local per-date comparison CSV')
-    parser.add_argument('--chart', type=Path, help='create a local chart: estimates vs one published feed')
+    parser.add_argument('--chart', type=Path, help='create six local charts: old and new estimates vs published closes')
     args = parser.parse_args(argv)
     if args.chart and args.references_only:
         parser.error('--chart requires estimates')
@@ -234,7 +237,9 @@ def main(argv=None):
     estimates = {}
     if not args.references_only:
         try:
-            estimates = load_estimates(args.estimates.read_text(encoding='utf-8-sig'))
+            fields = ('qvix_estimate_pct', 'legacy_vix30_pct') if args.chart else ('qvix_estimate_pct',)
+            estimates_by_field = load_estimates(args.estimates.read_text(encoding='utf-8-sig'), fields)
+            estimates = estimates_by_field['qvix_estimate_pct']
         except (OSError, ValueError, csv.Error) as error:
             print(f'estimates unavailable ({args.estimates}): {error}', file=sys.stderr)
             return 1
@@ -289,7 +294,7 @@ def main(argv=None):
     if args.chart:
         published, label = (raw, 'OptBBS k.csv') if raw else (mirror, 'AKShare 同源快照')
         try:
-            write_comparison_chart(args.chart, estimates, published, label)
+            write_comparison_chart(args.chart, estimates_by_field, published, label)
         except OSError as error:
             print(f'chart unavailable ({args.chart}): {error}', file=sys.stderr)
             return 1

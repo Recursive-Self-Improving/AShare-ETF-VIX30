@@ -1,6 +1,6 @@
 # 三只 ETF 的 QVIX：从期权行情复算，和论坛收盘对账
 
-目标是期权论坛的 [50ETF QVIX](https://1.optbbs.com/s/vix.shtml?50ETF)、[创业板 QVIX](https://1.optbbs.com/s/vix.shtml?CYB)、[科创板 QVIX](https://1.optbbs.com/s/vix.shtml?KCB)。打开 **`three_markets_vix30.html`** 看三条独立复算曲线；`three_markets_vix30.csv` 的 `*_qvix_estimate_pct` 是估计的**日收盘、年化百分数**，不是论坛原值。例：`20` 表示 20%，误差 `+1` 是高出 1 个波动率点。文件名沿用原下载地址，已不是旧的结算价类 VIX／近平值 IV。HO 保持独立。
+目标是期权论坛的 [50ETF QVIX](https://1.optbbs.com/s/vix.shtml?50ETF)、[创业板 QVIX](https://1.optbbs.com/s/vix.shtml?CYB)、[科创板 QVIX](https://1.optbbs.com/s/vix.shtml?KCB)。打开 **`three_markets_vix30.html`** 查看六图：先旧版、再新版，每组按上证50ETF、科创50ETF、创业板 ETF 排列。同一 ETF 的两图使用同一组交易日和纵轴刻度。`three_markets_vix30.csv` 中，`*_legacy_vix30_pct` 为旧版结算价固定 30 天类 VIX，`*_qvix_estimate_pct` 为新版期权收盘价 QVIX 估算。两者均为年化百分数，不是论坛发布值。例：`20` 表示 20%，误差 `+1` 是高出 1 个波动率点。HO 保持独立。
 
 ## 算法证据与实现
 
@@ -26,7 +26,7 @@ python3 etf_vix30.py 159915 --chain 159915_chain.csv.gz --end 2024-09-30 --out /
 python3 qvix_compare.py --chart qvix_vs_optbbs.html --details /tmp/qvix-errors.csv
 ```
 
-最后一条才读取参考数据：逐市场、逐日对齐，给出配对数、缺失数、偏差（复算减发布）、MAE、RMSE、最大绝对误差所在日。打开新生成的 `qvix_vs_optbbs.html`，实线是独立复算，虚线是论坛收盘；拖动缩放，悬停看同日数值。本地图与明细写到**新路径**，不随 Pages 发布。只选固定镜像可加 `--reference mirror`；若已有文件，`--offline --raw-file /path/to/k.csv --mirror-dir /path/to/qvix-group` 不访问网络。
+最后一条才读取参考数据：逐市场、逐日对齐，给出配对数、缺失数、偏差（复算减发布）、MAE、RMSE、最大绝对误差所在日。新生成的 `qvix_vs_optbbs.html` 按相同顺序画六张图，每张保留对应 ETF 的论坛收盘作虚线参考；拖动可独立缩放，悬停看同日数值。本地图与明细写到**新路径**，不随 Pages 发布。只选固定镜像可加 `--reference mirror`；若已有文件，`--offline --raw-file /path/to/k.csv --mirror-dir /path/to/qvix-group` 不访问网络。
 
 数据对账依据：
 
@@ -44,7 +44,7 @@ python3 qvix_compare.py --chart qvix_vs_optbbs.html --details /tmp/qvix-errors.c
 
 三个市场最大偏差都在 **2026-03-23**。当天论坛收盘是 `42.16 / 57.39 / 69.75`，复算是 `23.15 / 33.69 / 41.82`。一个线索：当天若**不展期，只算离到期两天的合约**，得到 `41.72 / 55.16 / 64.94`，明显靠近发布值。但把“不展期只用近月”应用到所有可比日，MAE 反而升至 `1.94 / 2.50 / 4.95`（2810 / 973 / 821 日）。不能据这一个异常日把近月当成 QVIX，或断言论坛在特定行情下换了公式。
 
-与旧结算价版本在相同日期比较，新口径也不是三个市场都更准：50ETF 的 MAE 从 `0.787` 到 `0.792`（2659 日），CYB 从 `1.077` 到 `1.089`（921 日），KCB 从 `2.010` 到 `1.998`（783 日）。改变的是可解释的取价和展期口径；仅把结算换成收盘不能消除论坛差异。
+**新旧版基本持平。** 截至 2026-11-18，只比较两版都能算且论坛有收盘值的日期：上证50ETF 的 MAE 从 `0.787` 到 `0.792`（2659 日），创业板从 `1.077` 到 `1.089`（921 日），科创50ETF 从 `2.010` 到 `1.998`（783 日）。50ETF 和创业板略升，科创板略降，变化都不到 0.02 个波动率点。新版的优点是用各 ETF 的期权收盘价，并按公开规则换月，计算依据更清楚，不代表更接近论坛原值。
 
 论坛页面要求商业使用先取得授权。参考行情仅用于本地研究核验，重新分发前须确认许可。
 
@@ -82,7 +82,7 @@ python3 update_vix30.py --start 2000-01-01   # 从可用的最早一日回填至
 
 首次在仓库的 **Settings → Pages → Build and deployment** 中将 **Source** 设为 **GitHub Actions**，然后在默认分支手动运行 **Deploy GitHub Pages**。此后，定时更新提交数据时会直接调用发布流程；`master` 上的报表变动也会触发发布。若分支保护禁止 Actions 直接推送，更新任务将无法保存历史。
 
-Pages 根路径展示三只 ETF 图表；`ho_vix30.html` 是 HO 图表，`three_markets_vix30.csv` 是 ETF 对照数据。
+Pages 根路径展示三只 ETF 的新旧六图，不含论坛原始行情；`ho_vix30.html` 是独立 HO 图表，`three_markets_vix30.csv` 是 ETF 新旧估计值的对照数据。
 
 ## 能回到哪一天
 
