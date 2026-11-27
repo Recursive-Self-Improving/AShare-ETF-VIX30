@@ -1,9 +1,13 @@
 import csv
 import gzip
 import unittest
+from datetime import date
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
+from fetch_sse_etf import RECORD, adjustment_cutoffs, chain
 from update_vix30 import merge_slice
 from vix_reports import write_reports
 
@@ -26,19 +30,47 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(gzip.decompress(repeated.read_bytes()).decode(), header + kept + corrected + added)
             self.assertEqual(repeated.read_bytes(), combined.read_bytes())
 
-    def test_comparison_includes_etf_before_ho_and_iv_without_a_vix(self):
-        first, empty, last = '2022-09-26', '2023-01-05', '2023-01-06'
-        etf = {first: {'trade_date': first, 'vix30_pct': '18.9', 'near_atm_iv30_pct': '17.1'},
-               empty: {'trade_date': empty, 'status': 'no_bracket'}}
-        ho = {last: {'trade_date': last, 'near_atm_iv30_pct': '19.2', 'status': 'insufficient_chain'}}
+    def test_comparison_uses_only_etf_dates_and_keeps_iv_without_vix(self):
+        first, empty, last, ho_day = '2016-01-04', '2023-01-05', '2023-01-06', '2023-01-09'
+        fifty = {first: {'trade_date': first, 'vix30_pct': '18.9', 'near_atm_iv30_pct': '17.1'},
+                 empty: {'trade_date': empty, 'status': 'no_bracket'}}
+        etf = {last: {'trade_date': last, 'near_atm_iv30_pct': '19.2', 'status': 'insufficient_chain'}}
+        ho = {ho_day: {'trade_date': ho_day, 'vix30_pct': '33'}}
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write_reports(root, {'ho': ho, '159915': etf, '588000': {}})
+            write_reports(root, {'ho': ho, '510050': fifty, '159915': etf, '588000': {}})
             with (root / 'three_markets_vix30.csv').open(encoding='utf-8-sig', newline='') as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual([r['trade_date'] for r in rows], [first, last])
-            self.assertEqual((rows[0]['159915_vix30_pct'], rows[0]['ho_vix30_pct']), ('18.9', ''))
-            self.assertEqual((rows[1]['ho_vix30_pct'], rows[1]['ho_near_atm_iv30_pct']), ('', '19.2'))
+            self.assertNotIn('ho_vix30_pct', rows[0])
+            self.assertEqual((rows[0]['510050_vix30_pct'], rows[0]['159915_vix30_pct']), ('18.9', ''))
+            self.assertEqual((rows[1]['159915_vix30_pct'], rows[1]['159915_near_atm_iv30_pct']), ('', '19.2'))
+
+    def test_sse_chain_keeps_only_standard_settlements_across_an_adjustment(self):
+        eve, ex = date(2023, 11, 24), date(2023, 11, 27)
+        sessions = [20231124, 20231127]
+        calendar = sessions + [20231227, 20240124, 20240327, 20240626]
+        metadata = {eve: {}, ex: {}}
+        members = {}
+        archive_bytes = BytesIO()
+        with ZipFile(archive_bytes, 'w') as archive:
+            for i, month in enumerate(('2312', '2401', '2403', '2406')):
+                old, new = str(10000000 + i), str(10000010 + i)
+                standard = ('C', month, 'M', '02500')
+                metadata[eve][old] = standard
+                metadata[ex][old] = ('C', month, 'A', '02500')
+                metadata[ex][new] = standard
+                members[old], members[new] = old, new
+                archive.writestr(old, RECORD.pack(sessions[0], 0, 0, 0, 0, 0, 0, .1) +
+                                 RECORD.pack(sessions[1], 0, 0, 0, 0, 0, 0, .99))
+                archive.writestr(new, RECORD.pack(sessions[1], 0, 0, 0, 0, 0, 0, .12))
+        with ZipFile(archive_bytes) as archive:
+            cutoffs = adjustment_cutoffs(metadata, [(eve, ex)])
+            rows, _, accepted = chain('510050', archive, calendar, members, sessions, metadata, {}, cutoffs)
+        self.assertEqual(accepted, sessions)
+        self.assertEqual([(day, price, code) for day, _, _, _, price, code in rows],
+                         [(sessions[0], '0.1000', str(10000000 + i)) for i in range(4)] +
+                         [(sessions[1], '0.1200', str(10000010 + i)) for i in range(4)])
 
 
 if __name__ == '__main__':

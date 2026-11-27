@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """按标准 ETF 期权日结算价计算30自然日类 VIX、近平值 IV。Python 3.10+，仅标准库。
 
-解压整包后运行：python3 etf_vix30.py 159915  或  python3 etf_vix30.py 588000。
-默认调用对应抓取脚本。离线复算可加 --chain 159915_chain.csv.gz 或 --chain 588000_chain.csv.gz。
-交易日取自各 ETF 自身行情；ho_vix30_daily.csv 默认仅供读取当日1M Shibor。
+解压整包后运行：python3 etf_vix30.py 510050（或 159915、588000）。
+默认调用对应抓取脚本。离线复算可加 --chain <ETF>_chain.csv.gz。
+510050 默认从自己的逐日表读取同日 1M Shibor；其他 ETF 默认读取 ho_vix30_daily.csv。
 输入链：单个标的、未调整的标准合约，trade_date,expiry,strike,cp,settle,contract_code。
 日期 YYYY-MM-DD；cp=C/P；价格单位元/份；settle 只取对应交易日的结算价。
 missing_rate＝当日缺 Shibor；missing_chain＝已知交易日无可用合约；
@@ -22,11 +22,11 @@ from datetime import date
 from pathlib import Path
 
 import fetch_chinext
-import fetch_star50
+import fetch_sse_etf
 from fetch_chinext import coverage_path
 from ho_vix30 import FIELDS, daily
 
-LISTING_DATES = {'159915': fetch_chinext.LISTED, '588000': fetch_star50.LISTING_DATE}
+LISTING_DATES = {'159915': fetch_chinext.LISTED, **fetch_sse_etf.LISTING_DATES}
 DAILY_FIELDS = ('etf', *FIELDS, 'standard_contracts', 'missing_in_used_terms')
 
 
@@ -106,13 +106,14 @@ def fetch_days(etf, start, end, rates, chain_path):
     """Fetch inclusive ETF sessions into a staging chain and return daily rows.
 
     `rates` maps date to 1M Shibor in percent. Missing rates never supply a calendar.
-    A session beyond the source frontier or with unverified STAR strips is omitted.
+    510050 的行情已覆盖但未通过标准链核对的交易日保留缺失诊断。
     """
     start = max(start, LISTING_DATES[etf])
     if etf == '159915':
         days, _, _, _ = fetch_chinext.fetch_chain(start, end, chain_path)
     else:
-        days, _, _, _, _ = fetch_star50.fetch_chain(start, end, chain_path)
+        verified, _, _, _, _, calendar = fetch_sse_etf.fetch_chain(etf, start, end, chain_path)
+        days = calendar if etf == '510050' else verified
     return list(chain_days(etf, chain_path, start, end, rates, days))
 
 
@@ -120,12 +121,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('etf', choices=LISTING_DATES)
     p.add_argument('--chain', type=Path, help='已有的标准合约链；不指定则下载到当前目录')
-    p.add_argument('--reference', type=Path, default=Path('ho_vix30_daily.csv'))
+    p.add_argument('--reference', type=Path, help='含同日 1M Shibor 的逐日表')
     p.add_argument('--start', type=date.fromisoformat)
     p.add_argument('--end', type=date.fromisoformat)
     p.add_argument('--out', type=Path, help='默认 <ETF>_vix30_daily.csv')
     args = p.parse_args()
-    rates = sessions(args.reference, args.start, args.end)
+    reference = args.reference or Path('510050_vix30_daily.csv' if args.etf == '510050' else 'ho_vix30_daily.csv')
+    rates = sessions(reference, args.start, args.end)
     start = max(args.start or LISTING_DATES[args.etf], LISTING_DATES[args.etf])
     end = args.end or (date.max if args.chain else max(rates, default=date.today()))
     if args.chain:

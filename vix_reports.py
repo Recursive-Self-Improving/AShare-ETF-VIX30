@@ -1,20 +1,20 @@
-"""Rebuild the offline graphs and comparison CSV from the three per-market ledgers."""
+"""Rebuild the three-ETF comparison and standalone HO chart from the daily ledgers."""
 import csv
 import json
 import math
 from pathlib import Path
 
 
-MARKETS = ('ho', '159915', '588000')
+ETF_MARKETS = ('510050', '159915', '588000')
 METRICS = ('vix30_pct', 'near_atm_iv30_pct')
-WIDE_FIELDS = ('trade_date', *(f'{m}_{v}' for v in (*METRICS, 'status') for m in MARKETS),
+WIDE_FIELDS = ('trade_date', *(f'{m}_{v}' for v in (*METRICS, 'status') for m in ETF_MARKETS),
                '159915_missing_in_used_terms')
 
 
 def comparison(ledgers):
-    for day in sorted(set().union(*(table.keys() for table in ledgers.values()))):
+    for day in sorted(set().union(*(ledgers[m] for m in ETF_MARKETS))):
         row = {'trade_date': day}
-        for market in MARKETS:
+        for market in ETF_MARKETS:
             source = ledgers[market].get(day, {})
             for name in (*METRICS, 'status'):
                 row[f'{market}_{name}'] = source.get(name, '')
@@ -85,11 +85,11 @@ def write_reports(directory, ledgers):
     with (directory / 'three_markets_vix30.csv').open('w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.DictWriter(stream, WIDE_FIELDS)
         writer.writeheader()
-        writer.writerows(r for r in rows if any(r[f'{m}_{v}'] for m in MARKETS for v in METRICS))
-    chart(directory / 'three_markets_vix30.html', '三市场：30天类 VIX', rows,
+        writer.writerows(r for r in rows if any(r[f'{m}_{v}'] for m in ETF_MARKETS for v in METRICS))
+    chart(directory / 'three_markets_vix30.html', '三只 ETF：30天类 VIX', rows,
           [('159915_vix30_pct', '创业板ETF（159915）', '#2877a8', False),
            ('588000_vix30_pct', '科创50ETF（588000）', '#ca6928', False),
-           ('ho_vix30_pct', '上证50股指（HO）', '#379576', True)])
+           ('510050_vix30_pct', '上证50ETF（510050）', '#379576', True)])
     ho = ledgers['ho']
     chart(directory / 'ho_vix30.html', '上证50：30天隐含波动率', [ho[day] for day in sorted(ho)],
           [('vix30_pct', '类 VIX', '#2877a8', False),
