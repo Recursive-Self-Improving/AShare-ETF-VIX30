@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Download standard SSE 588000 option settlements. Python 3.10+, stdlib only.
+"""Download standard SSE 510050 or 588000 option settlements. Python 3.10+, stdlib only.
 
-Caches the broker bulk archive and dated SSE disclosures in $XDG_CACHE_HOME
-(default ~/.cache)/fetch_star50. Only 588000 trading codes with marker M are
-eligible; zero expiry-day settlements are excluded from the positive chain.
+Only trading codes with marker M are eligible; zero expiry-day settlements are
+excluded. For 510050, dated SSE snapshots bound the standard terms of contracts
+adjusted on ETF ex-dividend dates.
 Prices: https://www.tdx.com.cn/article/alldata.html (上海股票期权日线).
 The option .day record is <IffffIIf; the last float is same-day settlement,
 not the preceding close float. Layout: https://www.daotoyi.cn/pages/2cdc20/.
@@ -41,10 +41,12 @@ RISK = 'SSE_ZQPZ_YSP_GGQQZSXT_YSHQ_QQFXZB_DATE_L'
 PREINFO = 'SSE_ZQPZ_YSP_GGQQZSXT_XXPL_DRHY_SEARCH_L'
 LISTED = 'SSE_ZQPZ_YSP_OPTZSXT_ADJUST_INFO_HYXG_SEARCH_L'
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'fetch_star50'
-LISTING_DATE = date(2023, 6, 5)
+LISTING_DATES = {'510050': date(2015, 2, 9), '588000': date(2023, 6, 5)}
+RISK_SYMBOLS = {'510050': '50ETF', '588000': '科创50'}
+ACTIONS_URL = 'https://fundf10.eastmoney.com/fhsp_510050.html'
 RECORD = struct.Struct('<IffffIIf')
 MEMBER = re.compile(r'8#([0-9]{8})\.day')
-SYMBOL = re.compile(r'588000([CP])([0-9]{4})([A-Z])([0-9]{5})')
+SYMBOL = re.compile(r'(510050|588000)([CP])([0-9]{4})([A-Z])([0-9]{5})')
 HEADER = ('trade_date', 'expiry', 'strike', 'cp', 'settle', 'contract_code')
 
 
@@ -79,24 +81,28 @@ def sse(sql_id, **parameters):
     return payload, result['result']
 
 
-def contract_fields(row):
+def market_cache(etf):
+    return CACHE if etf == '588000' else CACHE / etf
+
+
+def contract_fields(etf, row):
     code = row['SECURITY_ID']
     symbol = row['CONTRACT_ID']
     match = SYMBOL.fullmatch(symbol)
-    if not re.fullmatch(r'[0-9]{8}', code) or not match:
-        raise ValueError(f'unexpected 588000 contract: {code} {symbol}')
-    return code, match.groups()
+    if not re.fullmatch(r'[0-9]{8}', code) or not match or match[1] != etf:
+        raise ValueError(f'unexpected {etf} contract: {code} {symbol}')
+    return code, match.groups()[1:]
 
 
-def risk_snapshot(day):
-    path = CACHE / 'risk' / f'{day:%Y%m%d}.json'
+def risk_snapshot(etf, day):
+    path = market_cache(etf) / 'risk' / f'{day:%Y%m%d}.json'
     if path.is_file():
         rows = json.loads(path.read_bytes())['result']
     else:
-        payload, rows = sse(RISK, trade_date=day.strftime('%Y%m%d'), contractSymbol='科创50')
+        payload, rows = sse(RISK, trade_date=day.strftime('%Y%m%d'), contractSymbol=RISK_SYMBOLS[etf])
     if not rows or any(row['TRADE_DATE'] != day.isoformat() for row in rows):
         raise ValueError(f'empty or misdated SSE risk snapshot for {day}')
-    contracts = dict(map(contract_fields, rows))
+    contracts = dict(contract_fields(etf, row) for row in rows)
     if len(contracts) != len(rows):
         raise ValueError(f'duplicate SSE contract IDs on {day}')
     if not path.is_file():
@@ -104,16 +110,16 @@ def risk_snapshot(day):
     return contracts
 
 
-def expiry_day_listings(day):
+def expiry_day_listings(etf, day):
     date_code = day.strftime('%Y%m%d')
-    path = CACHE / 'listing' / f'{date_code}-HYXG.json'
+    path = market_cache(etf) / 'listing' / f'{date_code}-HYXG.json'
     if path.is_file():
         rows = json.loads(path.read_bytes())['result']
     else:
-        payload, rows = sse(LISTED, adjustDate=date_code, securityCode='588000')
+        payload, rows = sse(LISTED, adjustDate=date_code, securityCode=etf)
     contracts = {}
     for row in rows:
-        code, fields = contract_fields(row)
+        code, fields = contract_fields(etf, row)
         if row['ADJUST_DATE'] != date_code or row['START_DATE'] != date_code:
             raise ValueError(f'misdated SSE listing {code} for {day}')
         if row['EXPIRE_DATE'] == date_code:
@@ -125,16 +131,16 @@ def expiry_day_listings(day):
     return contracts
 
 
-def future_expiries(months):
-    path = CACHE / 'preinfo.json'
+def future_expiries(etf, months):
+    path = market_cache(etf) / 'preinfo.json'
     for cached in ([True, False] if path.is_file() else [False]):
         if cached:
             rows = json.loads(path.read_bytes())['result']
         else:
-            payload, rows = sse(PREINFO, securityId='588000')
+            payload, rows = sse(PREINFO, securityId=etf)
         expiries = {}
         for row in rows:
-            _, (_, month, marker, _) = contract_fields(row)
+            _, (_, month, marker, _) = contract_fields(etf, row)
             if marker != 'M':
                 continue
             if row['CONTRACT_UNIT'] != '10000' or row['CHANGEFLAG'] != '否':
@@ -179,10 +185,44 @@ def archive_calendar(archive):
     return sorted(days), members, single_session
 
 
-def snapshots(calendar, single_session, start, end):
+def action_days(first, last):
+    req = Request(ACTIONS_URL, headers={'User-Agent': 'Mozilla/5.0'})
+    with urlopen(req, timeout=20) as response:
+        html = response.read().decode('utf-8')
+    dates = set()
+    for table, column in (('cfxq', 2), ('fhxq', 1)):
+        body = re.search(rf'<table[^>]*\b{table}\b[^>]*>.*?<tbody>(.*?)</tbody>', html, re.S)
+        if not body:
+            raise ValueError(f'missing 510050 corporate action table: {table}')
+        rows = re.findall(r'<tr>(.*?)</tr>', body[1], re.S)
+        if not rows:
+            raise ValueError(f'empty 510050 corporate action table: {table}')
+        for row in rows:
+            cells = re.findall(r'<td>(.*?)</td>', row, re.S)
+            if len(cells) <= column:
+                raise ValueError(f'malformed 510050 corporate action row: {row}')
+            dates.add(ymd(date.fromisoformat(cells[column])))
+    return sorted(d for d in dates if first <= d <= last)
+
+
+def adjustment_cutoffs(metadata, actions):
+    cutoffs = {}
+    for before, after in actions:
+        previous = metadata[before]
+        current = metadata[after]
+        for code, fields in previous.items():
+            if fields[2] != 'M':
+                continue
+            if code in current and current[code][2] == 'M':
+                raise ValueError(f'510050 contract {code} was not adjusted on {after}')
+            cutoffs[code] = ymd(after)
+    return cutoffs
+
+
+def snapshots(etf, calendar, single_session, start, end):
     requested = calendar[bisect.bisect_left(calendar, ymd(start)):bisect.bisect_right(calendar, ymd(end))]
     if not requested:
-        return [], {}, {}
+        return [], {}, {}, {}
     selected = {requested[0], requested[-1]}
     listing_days = set()
     fallback_days = {requested[-1]}
@@ -196,11 +236,19 @@ def snapshots(calendar, single_session, start, end):
             # the expiry-eve nor expiry-day risk release contains it.
             if calendar[index] in single_session:
                 listing_days.add(calendar[index])
+    actions = []
+    if etf == '510050':
+        for day in action_days(requested[0], requested[-1]):
+            index = bisect.bisect_left(calendar, day)
+            if not index or calendar[index] != day:
+                raise ValueError(f'510050 corporate action outside SSE trading calendar: {day}')
+            actions.append((as_date(calendar[index - 1]), as_date(day)))
+            selected.update((calendar[index - 1], day))
     selected = sorted(map(as_date, selected))
     listing_days = sorted(map(as_date, listing_days))
     def optional(fetch, day):
         try:
-            return fetch(day)
+            return fetch(etf, day)
         except (OSError, ValueError) as error:
             print(f'Skipping unavailable SSE metadata for {day}: {error}', file=sys.stderr)
             return None
@@ -217,11 +265,13 @@ def snapshots(calendar, single_session, start, end):
                           - set(selected))
         metadata.update(available(pool, risk_snapshot, fallback))
         listings = available(pool, expiry_day_listings, listing_days)
-    return requested, metadata, listings
+    cutoffs = adjustment_cutoffs(metadata, actions)
+    return requested, metadata, listings, cutoffs
 
 
-def chain(archive, calendar, members, requested, metadata, listings):
-    contracts = {}
+def chain(etf, archive, calendar, members, requested, metadata, listings, cutoffs):
+    standard = {}
+    adjusted = set()
     checks = {}
     for day, snapshot in sorted(metadata.items()):
         day_code = ymd(day)
@@ -233,9 +283,13 @@ def chain(archive, calendar, members, requested, metadata, listings):
             checks.setdefault(month, {})[day_code] = codes
     for snapshot in (*metadata.values(), *listings.values()):
         for code, fields in snapshot.items():
-            if contracts.setdefault(code, fields) != fields:
-                raise ValueError(f'SSE contract changed terms: {code}; cannot infer the adjustment date')
-    standard = {code: fields for code, fields in contracts.items() if fields[2] == 'M'}
+            if fields[2] == 'M':
+                if standard.setdefault(code, fields) != fields:
+                    raise ValueError(f'conflicting standard SSE contract terms: {code}')
+            else:
+                adjusted.add(code)
+    if unknown := (standard.keys() & adjusted) - cutoffs.keys():
+        raise ValueError(f'SSE contracts adjusted without a verified date: {sorted(unknown)}')
     expiries = {}
     months = {fields[1] for fields in standard.values()}
     for month in months:
@@ -245,7 +299,7 @@ def chain(archive, calendar, members, requested, metadata, listings):
     if pending := months - expiries.keys():
         try:
             expiries.update((month, ymd(expiry))
-                            for month, expiry in future_expiries(pending).items() if month in pending)
+                            for month, expiry in future_expiries(etf, pending).items() if month in pending)
         except (OSError, ValueError) as error:
             print(f'Skipping unavailable SSE maturities: {error}', file=sys.stderr)
 
@@ -260,6 +314,7 @@ def chain(archive, calendar, members, requested, metadata, listings):
         if month not in expiries:
             continue
         expiry = expiries[month]
+        cutoff = cutoffs.get(code, expiry + 1)
         # The last disclosure without this listed contract bounds a potentially
         # missing opening segment; expiry-only listings do not affect live strips.
         manifest = checks.get(month, {})
@@ -276,9 +331,11 @@ def chain(archive, calendar, members, requested, metadata, listings):
         opening = min(dates, default=expiry)
         begin = (bisect.bisect_right(requested, preceding) if opening > first_seen else
                  bisect.bisect_left(requested, opening))
-        stop = bisect.bisect_left(requested, expiry)
+        stop = bisect.bisect_left(requested, min(expiry, cutoff))
         bad.update(day for day in requested[begin:stop] if day not in dates)
         for day, settle in prices:
+            if day >= cutoff:
+                continue  # The archive is keyed by security ID, which survives adjustment.
             if day in observed and day < expiry:
                 observed[day].setdefault(month, set()).add(code)
             if not first <= day <= last:
@@ -306,9 +363,7 @@ def chain(archive, calendar, members, requested, metadata, listings):
     # SSE lists four live months. After the expiring month becomes unusable
     # that session has only three; its expiry-day listings are for the chain,
     # never for the VIX calculation. Do not silently skip any other maturity.
-    expiry_days = {calendar[index] for day in requested
-                   if (index := bisect.bisect_left(calendar, ymd(nominal_expiry(str(day)[2:6]))))
-                   < len(calendar)}
+    expiry_days = set(expiries.values())
     accepted = {day for day in requested
                 if day not in bad and len(active.get(day, ())) == (3 if day in expiry_days else 4)}
     if skipped := set(requested) - accepted:
@@ -317,12 +372,12 @@ def chain(archive, calendar, members, requested, metadata, listings):
     return sorted(row for row in rows if row[0] in accepted), zeros, sorted(accepted)
 
 
-def fetch_chain(start, end, out, write_empty=True):
-    start = max(start, LISTING_DATE)
-    (CACHE / 'risk').mkdir(parents=True, exist_ok=True)
-    (CACHE / 'listing').mkdir(parents=True, exist_ok=True)
+def fetch_chain(etf, start, end, out, write_empty=True):
+    start = max(start, LISTING_DATES[etf])
+    (market_cache(etf) / 'risk').mkdir(parents=True, exist_ok=True)
+    (market_cache(etf) / 'listing').mkdir(parents=True, exist_ok=True)
     path = CACHE / 'shqqday.zip'
-    rows, zeros, accepted, metadata, listings = [], 0, [], {}, {}
+    rows, zeros, accepted, requested, metadata, listings = [], 0, [], [], {}, {}
     if start <= end:
         if not path.is_file():
             download(path)
@@ -337,13 +392,13 @@ def fetch_chain(start, end, out, write_empty=True):
             else:
                 with zipfile.ZipFile(path) as archive:
                     calendar, members, single_session = archive_calendar(archive)
-        requested, metadata, listings = snapshots(calendar, single_session, start, end)
+        requested, metadata, listings, cutoffs = snapshots(etf, calendar, single_session, start, end)
         if requested:
             with zipfile.ZipFile(path) as archive:
-                rows, zeros, accepted = chain(archive, calendar, members, requested, metadata, listings)
+                rows, zeros, accepted = chain(etf, archive, calendar, members, requested, metadata, listings, cutoffs)
     if accepted or write_empty:
         write_chain(out, rows)
-    return list(map(as_date, accepted)), len(rows), zeros, len(metadata), len(listings)
+    return list(map(as_date, accepted)), len(rows), zeros, len(metadata), len(listings), list(map(as_date, requested))
 
 
 def write_chain(path, rows):
@@ -364,13 +419,14 @@ def write_chain(path, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('etf', choices=LISTING_DATES)
     parser.add_argument('--start', required=True, type=date.fromisoformat)
     parser.add_argument('--end', required=True, type=date.fromisoformat)
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
     if args.start > args.end:
         parser.error('--start must not follow --end')
-    days, count, zeros, snapshots, listings = fetch_chain(args.start, args.end, args.out, write_empty=False)
+    days, count, zeros, snapshots, listings, _ = fetch_chain(args.etf, args.start, args.end, args.out, write_empty=False)
     if not days:
         parser.error('no verified option sessions in requested dates; output not written')
     print(f'{args.out}: {count} rows, {len(days)} sessions ({days[0]}..{days[-1]}), '
@@ -382,4 +438,4 @@ if __name__ == '__main__':
     try:
         main()
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
-        sys.exit(f'fetch_star50: {exc}')
+        sys.exit(f'fetch_sse_etf: {exc}')

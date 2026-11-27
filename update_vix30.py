@@ -21,13 +21,13 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 import etf_vix30
 import ho_vix30
 from fetch_chinext import coverage_path
-from vix_reports import MARKETS, METRICS, write_reports
+from vix_reports import METRICS, write_reports
 
 ROOT = Path(__file__).resolve().parent
 LISTED = {'ho': ho_vix30.LISTED, **etf_vix30.LISTING_DATES}
 BUNDLE = 'etf_volatility_bundle.zip'
 REPORTS = ('three_markets_vix30.csv', 'three_markets_vix30.html', 'ho_vix30.html')
-SOURCES = ('README.md', 'ho_vix30.py', 'fetch_chinext.py', 'fetch_star50.py', 'etf_vix30.py',
+SOURCES = ('README.md', 'ho_vix30.py', 'fetch_chinext.py', 'fetch_sse_etf.py', 'etf_vix30.py',
            'vix_reports.py', 'vix_chart.js', 'update_vix30.py')
 
 
@@ -126,8 +126,8 @@ def merge_market(market, first, end, table, rates, cache, slices, stage):
 
 
 def build_bundle(stage):
-    names = (*SOURCES, *(ledger_name(m) for m in MARKETS), '159915_chain.csv.gz', '159915_chain_coverage.csv',
-             '588000_chain.csv.gz', *REPORTS)
+    names = (*SOURCES, *(ledger_name(m) for m in LISTED), *(f'{m}_chain.csv.gz' for m in etf_vix30.LISTING_DATES),
+             '159915_chain_coverage.csv', *REPORTS)
     with ZipFile(stage / BUNDLE, 'w') as bundle:
         for name in names:
             path = stage / name if (stage / name).is_file() else ROOT / name
@@ -144,7 +144,7 @@ def update(start, end, cache, stage):
     if start > end or (start.weekday() >= 5 and start + timedelta(days=7 - start.weekday()) > end):
         print('区间在上市前或只含周末；未改动文件。')
         return 0
-    tables = {m: load_ledger(ROOT / ledger_name(m)) for m in MARKETS}
+    tables = {m: load_ledger(ROOT / ledger_name(m)) for m in LISTED}
     rates = {date.fromisoformat(d): float(r['shibor_1m_pct']) for table in tables.values()
              for d, r in table.items() if r['shibor_1m_pct'] and str(start) <= d <= str(end)}
     try:
@@ -164,7 +164,7 @@ def update(start, end, cache, stage):
     slices.mkdir()
     changed = False
     failed = rate_error
-    for market in MARKETS:
+    for market in LISTED:
         first = max(start, LISTED[market])
         if first > end:
             continue
