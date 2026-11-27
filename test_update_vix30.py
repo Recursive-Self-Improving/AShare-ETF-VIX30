@@ -30,11 +30,11 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(gzip.decompress(repeated.read_bytes()).decode(), header + kept + corrected + added)
             self.assertEqual(repeated.read_bytes(), combined.read_bytes())
 
-    def test_comparison_uses_only_etf_dates_and_keeps_iv_without_vix(self):
+    def test_comparison_uses_only_independent_etf_estimates_and_dates(self):
         first, empty, last, ho_day = '2016-01-04', '2023-01-05', '2023-01-06', '2023-01-09'
-        fifty = {first: {'trade_date': first, 'vix30_pct': '18.9', 'near_atm_iv30_pct': '17.1'},
-                 empty: {'trade_date': empty, 'status': 'no_bracket'}}
-        etf = {last: {'trade_date': last, 'near_atm_iv30_pct': '19.2', 'status': 'insufficient_chain'}}
+        fifty = {first: {'trade_date': first, 'qvix_estimate_pct': '18.9'},
+                 empty: {'trade_date': empty, 'status': 'insufficient_chain'}}
+        etf = {last: {'trade_date': last, 'qvix_estimate_pct': '19.2', 'status': 'front_gt_30d'}}
         ho = {ho_day: {'trade_date': ho_day, 'vix30_pct': '33'}}
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -42,11 +42,12 @@ class HistoryTests(unittest.TestCase):
             with (root / 'three_markets_vix30.csv').open(encoding='utf-8-sig', newline='') as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual([r['trade_date'] for r in rows], [first, last])
-            self.assertNotIn('ho_vix30_pct', rows[0])
-            self.assertEqual((rows[0]['510050_vix30_pct'], rows[0]['159915_vix30_pct']), ('18.9', ''))
-            self.assertEqual((rows[1]['159915_vix30_pct'], rows[1]['159915_near_atm_iv30_pct']), ('', '19.2'))
+            self.assertEqual((rows[0]['510050_qvix_estimate_pct'], rows[0]['159915_qvix_estimate_pct']), ('18.9', ''))
+            self.assertEqual((rows[1]['510050_qvix_estimate_pct'], rows[1]['159915_qvix_estimate_pct']), ('', '19.2'))
 
-    def test_sse_chain_keeps_only_standard_settlements_across_an_adjustment(self):
+    def test_sse_chain_keeps_standard_settlements_and_closes_across_an_adjustment(self):
+        from fetch_sse_etf import write_chain
+
         eve, ex = date(2023, 11, 24), date(2023, 11, 27)
         sessions = [20231124, 20231127]
         calendar = sessions + [20231227, 20240124, 20240327, 20240626]
@@ -61,16 +62,23 @@ class HistoryTests(unittest.TestCase):
                 metadata[ex][old] = ('C', month, 'A', '02500')
                 metadata[ex][new] = standard
                 members[old], members[new] = old, new
-                archive.writestr(old, RECORD.pack(sessions[0], 0, 0, 0, 0, 0, 0, .1) +
-                                 RECORD.pack(sessions[1], 0, 0, 0, 0, 0, 0, .99))
-                archive.writestr(new, RECORD.pack(sessions[1], 0, 0, 0, 0, 0, 0, .12))
+                missing_close = (0, float('nan'), -1, float('inf'))[i]
+                archive.writestr(old, RECORD.pack(sessions[0], 0, 0, 0, .08, 1, 0, .1) +
+                                 RECORD.pack(sessions[1], 0, 0, 0, .98, 1, 0, .99))
+                archive.writestr(new, RECORD.pack(sessions[1], 0, 0, 0, missing_close, 0, 0, .12))
         with ZipFile(archive_bytes) as archive:
             cutoffs = adjustment_cutoffs(metadata, [(eve, ex)])
             rows, _, accepted = chain('510050', archive, calendar, members, sessions, metadata, {}, cutoffs)
         self.assertEqual(accepted, sessions)
-        self.assertEqual([(day, price, code) for day, _, _, _, price, code in rows],
-                         [(sessions[0], '0.1000', str(10000000 + i)) for i in range(4)] +
-                         [(sessions[1], '0.1200', str(10000010 + i)) for i in range(4)])
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'chain.csv.gz'
+            write_chain(out, rows)
+            with gzip.open(out, 'rt', newline='') as stream:
+                quotes = [(r['trade_date'], r['settle'], r['contract_code'], r['close'])
+                          for r in csv.DictReader(stream)]
+        self.assertEqual(quotes,
+                         [(eve.isoformat(), '0.1000', str(10000000 + i), '0.0800') for i in range(4)] +
+                         [(ex.isoformat(), '0.1200', str(10000010 + i), '') for i in range(4)])
 
 
 if __name__ == '__main__':

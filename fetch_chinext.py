@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the SZSE 159915 option chain from Tongdaxin daily settlement bars.
+"""Build the SZSE 159915 option chain from Tongdaxin daily settlements and closes.
 
 Sources: https://www.tdx.com.cn/article/alldata.html and SZSE's 合约变更
 report (option_hybg, listings tab1 and adjustments tab3). The last float in
@@ -30,7 +30,7 @@ from zipfile import ZipFile
 TDX = 'https://www.tdx.com.cn/products/data/data/vipdoc/szqqday.zip'
 SZSE = 'https://www.szse.cn/api/report/ShowReport'
 LISTED = date(2022, 9, 19)
-FIELDS = ('trade_date', 'expiry', 'strike', 'cp', 'settle', 'contract_code')
+FIELDS = ('trade_date', 'expiry', 'strike', 'cp', 'settle', 'contract_code', 'close')
 SERIES = re.compile(r'159915([CP])([0-9]{4})M([0-9]{6})')
 BAR = struct.Struct('<IffffIIf')
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'szse-option-159915'
@@ -151,7 +151,7 @@ def settlements(archive, metadata):
                 missing.append(code)
                 continue
             previous = 0
-            for day, _, _, _, _, _, _, settle in BAR.iter_unpack(bars.read(name)):
+            for day, _, _, _, close, _, _, settle in BAR.iter_unpack(bars.read(name)):
                 if day <= previous:
                     raise ValueError(f'Non-increasing Tongdaxin dates for {code}: {day}')
                 previous = day
@@ -165,7 +165,8 @@ def settlements(archive, metadata):
                 if settle == 0:
                     zeros += 1
                     continue
-                rows.append((as_date(day), expiry, strike, cp, f'{settle:.4f}', code))
+                close_price = f'{close:.4f}' if isfinite(close) and close > 0 else ''
+                rows.append((as_date(day), expiry, strike, cp, f'{settle:.4f}', code, close_price))
     return rows, sorted(map(as_date, days)), missing, zeros
 
 

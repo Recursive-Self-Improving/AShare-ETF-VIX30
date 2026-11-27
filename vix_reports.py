@@ -6,8 +6,8 @@ from pathlib import Path
 
 
 ETF_MARKETS = ('510050', '159915', '588000')
-METRICS = ('vix30_pct', 'near_atm_iv30_pct')
-WIDE_FIELDS = ('trade_date', *(f'{m}_{v}' for v in (*METRICS, 'status') for m in ETF_MARKETS),
+ETF_FIELDS = ('qvix_estimate_pct', 'status')
+WIDE_FIELDS = ('trade_date', *(f'{m}_{v}' for v in ETF_FIELDS for m in ETF_MARKETS),
                '159915_missing_in_used_terms')
 
 
@@ -16,13 +16,13 @@ def comparison(ledgers):
         row = {'trade_date': day}
         for market in ETF_MARKETS:
             source = ledgers[market].get(day, {})
-            for name in (*METRICS, 'status'):
+            for name in ETF_FIELDS:
                 row[f'{market}_{name}'] = source.get(name, '')
         row['159915_missing_in_used_terms'] = ledgers['159915'].get(day, {}).get('missing_in_used_terms', '')
         yield row
 
 
-def chart(path, title, rows, series):
+def chart(path, title, rows, series, note):
     # The shared x-axis includes diagnostic sessions: a missing reading breaks its own line.
     peak = max((float(row[key]) for row in rows for key, *_ in series if row.get(key)), default=0)
     target = max(peak, 1) / 5
@@ -44,9 +44,9 @@ def chart(path, title, rows, series):
     data = [[row['trade_date'], *(row.get(key) or None for key, *_ in series)] for row in rows]
     payload = json.dumps({'top': top, 'rows': data}, separators=(',', ':')).replace('<', r'\u003c')
     script = Path(__file__).with_name('vix_chart.js').read_text(encoding='utf-8')
-    note = '期权日结算价 · 年化百分比 · 横轴按交易日排列；无有效30天值时断线，不补值。'
+    # The ETF reconstruction and the standalone settlement-based HO chart have different inputs.
     if not peak:
-        note = '本区间没有可计算的30天读数。' + note
+        note = '本区间没有可计算的读数。' + note
     path.write_text(f'''<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
 <style>
@@ -85,12 +85,15 @@ def write_reports(directory, ledgers):
     with (directory / 'three_markets_vix30.csv').open('w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.DictWriter(stream, WIDE_FIELDS)
         writer.writeheader()
-        writer.writerows(r for r in rows if any(r[f'{m}_{v}'] for m in ETF_MARKETS for v in METRICS))
-    chart(directory / 'three_markets_vix30.html', '三只 ETF：30天类 VIX', rows,
-          [('159915_vix30_pct', '创业板ETF（159915）', '#2877a8', False),
-           ('588000_vix30_pct', '科创50ETF（588000）', '#ca6928', False),
-           ('510050_vix30_pct', '上证50ETF（510050）', '#379576', True)])
+        writer.writerows(r for r in rows if any(r[f'{m}_qvix_estimate_pct'] for m in ETF_MARKETS))
+    chart(directory / 'three_markets_vix30.html', '三只 ETF：QVIX 收盘复算（非期权论坛发布值）', rows,
+          [('159915_qvix_estimate_pct', '创业板 ETF（CYB）', '#2877a8', False),
+           ('588000_qvix_estimate_pct', '科创50 ETF（KCB）', '#ca6928', False),
+           ('510050_qvix_estimate_pct', '上证50 ETF（50ETF）', '#379576', True)],
+          '标准期权收盘价估计 · 年化 % · 按上交所方案 7 天展期；近月超过 30 天时取近月。'
+          '缺值断线；不是论坛原始行情，也不是盘中最高/最低。')
     ho = ledgers['ho']
     chart(directory / 'ho_vix30.html', '上证50：30天隐含波动率', [ho[day] for day in sorted(ho)],
           [('vix30_pct', '类 VIX', '#2877a8', False),
-           ('near_atm_iv30_pct', '近 ATM IV', '#ca6928', True)])
+           ('near_atm_iv30_pct', '近 ATM IV', '#ca6928', True)],
+          '期权日结算价 · 年化百分比 · 横轴按交易日排列；无有效30天值时断线，不补值。')

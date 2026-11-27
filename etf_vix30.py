@@ -1,16 +1,9 @@
 #!/usr/bin/env python3
-"""按标准 ETF 期权日结算价计算30自然日类 VIX、近平值 IV。Python 3.10+，仅标准库。
+"""用 ETF 标准合约收盘价独立复算期权论坛 QVIX 的日收盘估计（年化 %），不读取论坛指数。
 
-解压整包后运行：python3 etf_vix30.py 510050（或 159915、588000）。
-默认调用对应抓取脚本。离线复算可加 --chain <ETF>_chain.csv.gz。
-510050 默认从自己的逐日表读取同日 1M Shibor；其他 ETF 默认读取 ho_vix30_daily.csv。
-输入链：单个标的、未调整的标准合约，trade_date,expiry,strike,cp,settle,contract_code。
-日期 YYYY-MM-DD；cp=C/P；价格单位元/份；settle 只取对应交易日的结算价。
-missing_rate＝当日缺 Shibor；missing_chain＝已知交易日无可用合约；
-no_bracket＝无法插值30天；insufficient_chain＝不足以计算类VIX。均不外推、不跨日补值。
-所有波动率列单位为年化百分数。
-创业板 missing_in_used_terms 按深交所挂牌表核对30天所用期限缺少正结算价的合约数（包括实值档）；
-0＝完整，正数＝所用期限缺少报价，空＝不适用或没有挂牌覆盖表，并非没有缺口。
+python3 etf_vix30.py 510050 --chain 510050_chain.csv.gz --out /tmp/50.csv
+日期 YYYY-MM-DD，cp=C/P，strike、close 单位为元/份。无 close 不用 settle 替代。
+--reference 只读同日 1M Shibor；默认取本 ETF 的逐日表。计算约定、误差核验见 README。
 """
 import argparse
 import csv
@@ -18,17 +11,17 @@ import gzip
 import math
 from tempfile import TemporaryDirectory
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import fetch_chinext
 import fetch_sse_etf
 from fetch_chinext import coverage_path
-from ho_vix30 import FIELDS, daily
+from qvix import CLOSE, estimate
 
 LISTING_DATES = {'159915': fetch_chinext.LISTED, **fetch_sse_etf.LISTING_DATES}
-DAILY_FIELDS = ('etf', *FIELDS, 'standard_contracts', 'missing_in_used_terms')
-
+DAILY_FIELDS = ('etf', 'trade_date', 'qvix_estimate_pct', 'status', 'short_expiry', 'long_expiry',
+                'short_strikes', 'long_strikes', 'shibor_1m_pct', 'standard_contracts', 'missing_in_used_terms')
 
 
 def sessions(path, start, end):
@@ -50,15 +43,19 @@ def read_chain(path, start, end):
     contracts = Counter()
     opener = gzip.open if path.suffix == '.gz' else open
     with opener(path, 'rt', encoding='utf-8-sig', newline='') as f:
-        for row in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        if 'close' not in (reader.fieldnames or ()):
+            raise ValueError(f'{path}: 缺少 close 列；不能用结算价复算 QVIX 收盘')
+        for row in reader:
             day = date.fromisoformat(row['trade_date'])
             if not start <= day <= end:
                 continue
             expiry = date.fromisoformat(row['expiry'])
             if expiry < day:
                 raise ValueError(f'{day}: 合约 {row["contract_code"]} 已到期')
-            k, q, cp = float(row['strike']), float(row['settle']), row['cp']
-            if cp not in ('C', 'P') or not (0 < k < math.inf and 0 < q < math.inf):
+            k, cp = float(row['strike']), row['cp']
+            q = float(row['close']) if row['close'] else None
+            if cp not in ('C', 'P') or not 0 < k < math.inf or (q is not None and not 0 < q < math.inf):
                 raise ValueError(f'无效标准合约行情: {row}')
             pair = books.setdefault(day, {}).setdefault(expiry, {}).setdefault(k, {})
             if cp in pair:
@@ -83,22 +80,18 @@ def chain_days(etf, chain, start, end, rates, days=()):
     listed = listed_strips(coverage) if etf == '159915' and coverage.is_file() else {}
     sessions = set(days) | books.keys() | {day for day in listed if start <= day <= end}
     for day in sorted(sessions):
-        rate = rates.get(day)
-        strip = books.get(day)
-        if not strip:
-            row = {'trade_date': day, 'shibor_1m_pct': rate, 'status': 'missing_chain'}
-        else:
-            expected = listed.get(day, {})
-            for expiry in expected:
-                strip.setdefault(expiry, {})  # Don't skip over a wholly missing maturity.
-            row = daily(day, strip, {exp: exp for exp in strip}, None, rate)
-            if 'short_expiry' in row and 'long_expiry' in row:
-                used = {row['short_expiry'], row['long_expiry']}
-                if used <= expected.keys():
-                    gaps = [expected[e] - sum(map(len, strip[e].values())) for e in used]
-                    if min(gaps) < 0:
-                        raise ValueError(f'{day}: 实际合约数超过挂牌数，请核对期权链与挂牌表')
-                    row['missing_in_used_terms'] = sum(gaps)
+        strip = books.get(day, {})
+        expected = listed.get(day, {})
+        for expiry in expected:
+            strip.setdefault(expiry, {})  # Don't skip over a wholly missing maturity.
+        row = estimate(datetime.combine(day, CLOSE), strip, rates.get(day))
+        used = {row[key] for key in ('short_expiry', 'long_expiry') if key in row}
+        if used and used <= expected.keys():
+            gaps = [expected[e] - sum(q is not None for pair in strip[e].values() for q in pair.values())
+                    for e in used]
+            if min(gaps) < 0:
+                raise ValueError(f'{day}: 实际合约数超过挂牌数，请核对期权链与挂牌表')
+            row['missing_in_used_terms'] = sum(gaps)
         yield dict(row, etf=etf, standard_contracts=counts[day])
 
 
@@ -126,12 +119,14 @@ def main():
     p.add_argument('--end', type=date.fromisoformat)
     p.add_argument('--out', type=Path, help='默认 <ETF>_vix30_daily.csv')
     args = p.parse_args()
-    reference = args.reference or Path('510050_vix30_daily.csv' if args.etf == '510050' else 'ho_vix30_daily.csv')
+    own_ledger = Path(f'{args.etf}_vix30_daily.csv')
+    reference = args.reference or own_ledger
     rates = sessions(reference, args.start, args.end)
     start = max(args.start or LISTING_DATES[args.etf], LISTING_DATES[args.etf])
     end = args.end or (date.max if args.chain else max(rates, default=date.today()))
     if args.chain:
-        rows = list(chain_days(args.etf, args.chain, start, end, rates))
+        calendar = rates if reference.resolve() == own_ledger.resolve() else ()
+        rows = list(chain_days(args.etf, args.chain, start, end, rates, calendar))
     else:
         chain = Path(f'{args.etf}_chain.csv.gz')
         with TemporaryDirectory(dir=chain.parent) as directory:
