@@ -11,3 +11,4 @@
 - OptBBS `k.csv` and AKShare `observations.csv` are the same reference lineage. The first OHLC column (zero-based) is 1 for 50ETF, 71 for CYB, 83 for KCB. Validate paired closes; never train on or fill from that feed. Synchronized index snapshots are required for intraday OHLC.
 - In Tongdaxin's 32-byte ETF option bar the OHLC close at byte 16 is distinct from settlement at byte 28. Retain both and leave absent closes blank.
 - Scheduled tail recovery uses the last valid reading of each required series, not the newest ledger date, status, nearest tenor or comparison row. Observed Shibor bounds computable dates; only that market's published bars/settlement establish a session.
+- Scheduled tail recovery uses the last valid reading of each required series, not the newest ledger date, status, nearest tenor or comparison row. Observed Shibor bounds computable dates; only that market's published bars/settlement establish a session.
