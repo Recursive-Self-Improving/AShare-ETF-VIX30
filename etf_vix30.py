@@ -151,18 +151,19 @@ def chain_days(etf, chain, start, end, rates, days=()):
         yield dict(row, etf=etf, standard_contracts=counts[day])
 
 
-def fetch_days(etf, start, end, rates, chain_path):
-    """Fetch inclusive ETF sessions into a staging chain and return daily rows.
-
-    `rates` maps date to 1M Shibor in percent. Missing rates never supply a calendar.
-    510050 的行情已覆盖但未通过标准链核对的交易日保留缺失诊断。
-    """
+def fetch_sessions(etf, start, end, chain_path):
+    """Stage the normalized chain and return dates observed by this ETF's own source."""
     start = max(start, LISTING_DATES[etf])
     if etf == '159915':
         days, _, _, _ = fetch_chinext.fetch_chain(start, end, chain_path)
-    else:
-        verified, _, _, _, _, calendar = fetch_sse_etf.fetch_chain(etf, start, end, chain_path)
-        days = calendar if etf == '510050' else verified
+        return days
+    verified, _, _, _, _, calendar = fetch_sse_etf.fetch_chain(etf, start, end, chain_path)
+    # Keep 510050 diagnostics for observed sessions without a verified standard strip.
+    return calendar if etf == '510050' else verified
+
+
+def fetch_days(etf, start, end, rates, chain_path):
+    days = fetch_sessions(etf, start, end, chain_path)
     return list(chain_days(etf, chain_path, start, end, rates, days))
 
 

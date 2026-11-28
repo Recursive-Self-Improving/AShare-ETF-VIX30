@@ -1,12 +1,21 @@
 import csv
 import gzip
+import json
+import os
+import shutil
+import subprocess
+import sys
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+import etf_vix30
+import ho_vix30
+import update_vix30 as updater
+from fetch_chinext import FIELDS, coverage_path
 from fetch_sse_etf import RECORD, adjustment_cutoffs, chain
 from update_vix30 import merge_slice
 from vix_reports import write_reports
@@ -82,6 +91,216 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(quotes,
                          [(eve.isoformat(), '0.1000', str(10000000 + i), '0.0800') for i in range(4)] +
                          [(ex.isoformat(), '0.1200', str(10000010 + i), '') for i in range(4)])
+
+
+def fixture_chain(path, market, sessions):
+    """Four identified contracts, one exact-30-day tenor; the two price columns vary independently."""
+    with gzip.open(path, 'wt', newline='') as stream:
+        writer = csv.writer(stream, lineterminator='\n')
+        writer.writerow(FIELDS)
+        for day, (settle, close) in sorted(sessions.items()):
+            expiry = day + timedelta(days=30)
+            for i, (k, cp, mark) in enumerate(((90, 'P', 1), (100, 'C', 4), (100, 'P', 3), (110, 'C', 1))):
+                # With this put at 20 the settlement forward falls below the lowest strike: no legacy VIX.
+                settlement = (20 if i == 2 else 1) if settle is None else mark * settle
+                writer.writerow((day, expiry, k, cp, settlement, f'{expiry}/{i}', '' if close is None else mark * close))
+    if market == '159915':
+        with coverage_path(path).open('w', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(('trade_date', 'expiry', 'listed_standard_contracts'))
+            writer.writerows((d, d + timedelta(days=30), 4) for d in sorted(sessions))
+
+
+def fixture_ho(day, marks, rate):
+    return dict(trade_date=day, vix30_pct=marks[0], near_atm_iv30_pct=marks[1], shibor_1m_pct=rate,
+                nearest_term_vix_pct=17, nearest_term_atm_iv_pct=16, nearest_dte=29,
+                status='interpolated' if marks[0] else 'insufficient_chain')
+
+
+def install_offline_feed():
+    """Installed only in the test subprocess, before the real no-argument script starts."""
+    import datetime as clock
+
+    def offline(event, args):
+        if event == 'socket.connect':
+            raise AssertionError('CLI fixture attempted network access')
+
+    sys.addaudithook(offline)
+    feed = json.loads(Path('feed.json').read_text())
+    now = datetime.fromisoformat(feed['now'])
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    clock.datetime = Clock
+
+    def select(source, first, last):
+        with Path('calls').open('a') as log:
+            print(source, first, last, file=log)
+        if source in feed['failed']:
+            raise OSError(f'{source}: offline source failure')
+        return {date.fromisoformat(d): marks for d, marks in feed[source].items() if str(first) <= d <= str(last)}
+
+    def sessions(market, first, last, chain):
+        rows = select(market, first, last)
+        fixture_chain(chain, market, rows)
+        return sorted(rows)
+
+    ho_vix30.rates_by_day = lambda first, last: select('rates', first, last)
+    ho_vix30.fetch_days = lambda first, last, rates, cache: (
+        fixture_ho(d, marks, rates.get(d)) for d, marks in select('ho', first, last).items())
+    etf_vix30.fetch_sessions = sessions
+
+
+class DailyCLITests(unittest.TestCase):
+    thu, fri = '2026-11-26', '2026-11-27'
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name in (*updater.SOURCES, Path(__file__).name):
+            shutil.copyfile(updater.ROOT / name, self.root / name)
+        (self.root / 'sitecustomize.py').write_text(
+            'try:\n    from test_update_vix30 import install_offline_feed\n    install_offline_feed()\n'
+            'except BaseException:\n    import os, traceback\n    traceback.print_exc()\n    os._exit(2)\n')
+        self.feed = dict(now='2026-11-28T08:05:00+08:00', failed=[], rates={}, **{m: {} for m in updater.LISTED})
+
+    def seed(self, market, marks):
+        sessions = {date.fromisoformat(d): pair for d, pair in marks.items()}
+        if market == 'ho':
+            fields = ho_vix30.FIELDS
+            rows = [fixture_ho(d, pair, 1.39) for d, pair in sessions.items()]
+        else:
+            path = self.root / f'{market}_chain.csv.gz'
+            fixture_chain(path, market, sessions)
+            fields = etf_vix30.DAILY_FIELDS
+            rows = etf_vix30.chain_days(market, path, date.min, date.max, dict.fromkeys(sessions, 1.39), sessions)
+        updater.write_ledger(self.root / updater.ledger_name(market), fields,
+                             {str(r['trade_date']): updater.text_record(fields, r) for r in rows})
+
+    def supply(self, *days):
+        self.feed['rates'].update(dict.fromkeys(days, 1.39))
+        for m in updater.LISTED:
+            self.feed[m].update(dict.fromkeys(days, (2, 2)))
+
+    def cli(self, *args, code=0):
+        (self.root / 'feed.json').write_text(json.dumps(self.feed))
+        calls = self.root / 'calls'
+        calls.write_text('')
+        run = subprocess.run([sys.executable, 'update_vix30.py', *args], cwd=self.root, timeout=10,
+                             env=dict(os.environ, PYTHONPATH=str(self.root), XDG_CACHE_HOME=str(self.root / 'cache')),
+                             text=True, capture_output=True)
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        return calls.read_text().splitlines()
+
+    def ledger(self, market):
+        return updater.load_ledger(self.root / updater.ledger_name(market))
+
+    def test_missed_whole_sessions_but_not_older_holes_or_weekend(self):
+        old, anchor, wed = '2026-11-20', '2026-11-24', '2026-11-25'
+        for m in updater.LISTED:
+            self.seed(m, {old: (None, None), anchor: (1, 1)})
+        self.supply(old, anchor, wed, self.thu, self.fri, '2026-11-28')
+        self.assertCountEqual(self.cli(), [f'{m} {wed} {self.fri}' for m in ('rates', *updater.LISTED)])
+        for m in updater.LISTED:
+            table = self.ledger(m)
+            key = 'vix30_pct' if m == 'ho' else 'qvix_estimate_pct'
+            self.assertEqual(list(table), [old, anchor, wed, self.thu, self.fri])
+            self.assertEqual(table[old][key], '')
+            self.assertTrue(all(table[d][key] for d in (wed, self.thu, self.fri)))
+        self.assertEqual(self.cli(), [])
+
+    def test_independent_column_tails_pin_complementary_inputs_and_rebuild_offline(self):
+        self.seed('ho', {self.fri: (21, 20)})
+        self.seed('510050', {self.fri: (1, 1)})
+        self.seed('159915', {self.thu: (None, 1), self.fri: (1, None)})
+        self.seed('588000', {self.thu: (1, None), self.fri: (None, 1)})
+        q, legacy = 'qvix_estimate_pct', 'legacy_vix30_pct'
+        kept = {m: self.ledger(m)[self.fri][k] for m, k in [('159915', legacy), ('588000', q)]}
+        self.supply(self.thu, self.fri)
+        self.feed['rates'][self.fri] = 4.2  # A revised rate must not reprice the pinned side.
+        self.feed['588000'][self.fri] = (2, None)
+        self.assertCountEqual(self.cli(), [f'{m} {self.fri} {self.fri}' for m in ('rates', '159915', '588000')])
+        recovered = {}
+        for m, pinned, missing in [('159915', legacy, q), ('588000', q, legacy)]:
+            recovered[m] = row = self.ledger(m)[self.fri]
+            self.assertEqual((row[pinned], row['shibor_1m_pct']), (kept[m], '1.39'))
+            self.assertGreater(float(row[missing]), 0)
+        self.assertEqual(self.cli('--from-chains'), [])
+        for m in recovered:
+            self.assertEqual(self.ledger(m)[self.fri], recovered[m])
+
+    def test_ho_nearest_or_one_fixed_tenor_does_not_hide_other_fixed_tenor(self):
+        for m in etf_vix30.LISTING_DATES:
+            self.seed(m, {self.fri: (1, 1)})
+        self.seed('ho', {self.thu: (22, None), self.fri: (None, 20)})
+        self.supply(self.thu, self.fri)
+        self.feed['ho'][self.fri] = (24, None)
+        self.assertCountEqual(self.cli(), [f'{m} {self.fri} {self.fri}' for m in ('rates', 'ho')])
+        row = self.ledger('ho')[self.fri]
+        self.assertEqual((row['vix30_pct'], row['near_atm_iv30_pct']), ('24', '20'))
+
+    def test_partial_failure_publishes_healthy_markets_and_retries_only_missing_readings(self):
+        for m in updater.LISTED:
+            self.seed(m, {self.thu: (1, 1)})
+        self.supply(self.fri)
+        self.feed['failed'] = ['588000']
+        self.feed['159915'][self.fri] = (None, None)
+        self.cli(code=1)
+        self.assertNotIn(self.fri, self.ledger('588000'))
+        bad = self.ledger('159915')[self.fri]
+        self.assertEqual((bad['qvix_estimate_pct'], bad['legacy_vix30_pct'], bad['standard_contracts']), ('', '', '4'))
+        wide = updater.load_ledger(self.root / 'three_markets_vix30.csv')[self.fri]
+        self.assertTrue(wide['510050_qvix_estimate_pct'])
+        self.assertEqual(wide['159915_qvix_estimate_pct'], '')
+        self.feed['failed'] = []
+        self.feed['159915'][self.fri] = (2, 2)
+        self.assertCountEqual(self.cli(), [f'{m} {self.fri} {self.fri}' for m in ('rates', '159915', '588000')])
+        self.assertTrue(self.ledger('159915')[self.fri]['legacy_vix30_pct'])
+
+    def test_holiday_and_unclosed_day_do_not_become_sessions(self):
+        last, holiday, today = '2026-09-30', '2026-10-02', '2026-10-08'
+        for m in updater.LISTED:
+            self.seed(m, {last: (1, 1)})
+        self.supply(today)
+        self.feed['rates'][holiday] = 1.39  # Even a bank fixing is not evidence of an option session.
+        self.feed['now'] = today + 'T06:59:59+00:00'
+        self.cli()
+        self.assertEqual(self.cli('--end', today), [])  # Don't redirect a single-day request to yesterday.
+        for m in updater.LISTED:
+            self.assertEqual(list(self.ledger(m)), [last])
+        self.assertFalse((self.root / updater.BUNDLE).exists())
+        self.feed['now'] = today + 'T07:00:00+00:00'
+        del self.feed['159915'][today]  # Market not published yet, even though China has closed.
+        self.cli()
+        for m in updater.LISTED:
+            self.assertEqual(list(self.ledger(m)), [last] if m == '159915' else [last, today])
+
+    def test_explicit_single_day_and_inclusive_range_can_correct_old_readings(self):
+        first, second = '2024-09-27', '2024-09-30'
+        for m in updater.LISTED:
+            self.seed(m, {first: (1, 1), self.fri: (1, 1)})
+        saved = self.ledger('510050')
+        self.supply(first, second)
+        self.assertCountEqual(self.cli('--end', first), [f'{m} {first} {first}' for m in ('rates', *updater.LISTED)])
+        table = self.ledger('510050')
+        self.assertNotEqual(table[first]['legacy_vix30_pct'], saved[first]['legacy_vix30_pct'])
+        self.assertNotIn(second, table)
+        self.assertCountEqual(self.cli('--start', first, '--end', second),
+                              [f'{m} {first} {second}' for m in ('rates', *updater.LISTED)])
+        self.assertTrue(self.ledger('ho')[second]['vix30_pct'])
+        self.assertEqual(self.ledger('510050')[self.fri], saved[self.fri])
+
+    def test_empty_and_abnormally_stale_ledgers_do_not_start_at_listing(self):
+        old, outside, floor = '2020-01-02', '2026-10-28', '2026-10-29'
+        self.seed('510050', {old: (1, 1)})
+        self.supply(outside, floor, self.fri)
+        self.assertCountEqual(self.cli(), [f'{m} {floor} {self.fri}' for m in ('rates', *updater.LISTED)])
+        self.assertEqual(list(self.ledger('510050')), [old, floor, self.fri])
+        self.assertEqual(list(self.ledger('ho')), [floor, self.fri])
 
 
 if __name__ == '__main__':

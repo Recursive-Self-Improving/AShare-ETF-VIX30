@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Update yesterday (UTC), or backfill the inclusive --start/--end dates without dropping existing history."""
+"""补齐各市场最近有效读数以来的已收盘交易日；显式指定日期时重取该日或区间。"""
 import argparse
 import csv
 import fcntl
@@ -8,12 +8,14 @@ import gzip
 import heapq
 import io
 import logging
+import math
 import os
 import shutil
 import sys
 from collections import Counter
 from contextlib import ExitStack
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
@@ -21,6 +23,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 import etf_vix30
 import ho_vix30
 from fetch_chinext import coverage_path
+from qvix import CLOSE
 from vix_reports import write_reports
 
 ROOT = Path(__file__).resolve().parent
@@ -29,6 +32,11 @@ BUNDLE = 'etf_volatility_bundle.zip'
 REPORTS = ('three_markets_vix30.csv', 'three_markets_vix30.html', 'ho_vix30.html')
 SOURCES = ('README.md', 'ho_vix30.py', 'fetch_chinext.py', 'fetch_sse_etf.py', 'etf_vix30.py',
            'qvix.py', 'qvix_snapshots.py', 'qvix_compare.py', 'vix_reports.py', 'vix_chart.js', 'update_vix30.py')
+DAY = timedelta(days=1)
+AUTO_DAYS = 30  # Calendar days, including the cutoff. Explicit backfills have no such limit.
+ETF_PRICES = {'qvix_estimate_pct': 'close', 'legacy_vix30_pct': 'settle'}
+HO_REQUIRED = ('vix30_pct', 'near_atm_iv30_pct')
+HO_NEAREST = ('nearest_term_vix_pct', 'nearest_term_atm_iv_pct')
 
 
 def ledger_name(market):
@@ -45,6 +53,30 @@ def load_ledger(path):
                     raise ValueError(f'{path}: 重复交易日 {day}')
                 rows[day] = row
     return rows
+
+
+def has_reading(row, field):
+    try:
+        return 0 < float(row[field]) < math.inf
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def tail_start(market, table, end):
+    """Union of the missing suffixes: stop once each published series has its own anchor."""
+    floor = max(LISTED[market], end - (AUTO_DAYS - 1) * DAY)
+    pending = set(HO_REQUIRED if market == 'ho' else ETF_PRICES)
+    day = end
+    while day >= floor:
+        if day.weekday() < 5 and (row := table.get(day.isoformat())):
+            pending -= {field for field in pending if has_reading(row, field)}
+            if not pending:
+                return day + DAY
+        day -= DAY
+    if floor <= end:
+        print(f'{market}: {", ".join(sorted(pending))} 在最近 {AUTO_DAYS} 个自然日内无有效值；'
+              f'自动更新止于回溯下限 {floor}，更早请指定 --start。', flush=True)
+    return floor
 
 
 def open_slice(path):
@@ -84,6 +116,39 @@ def merge_slice(old_path, new_path, output, days, *, check_counts):
             raise ValueError(f'{new_path}: 合约行数与逐日统计不一致')
 
 
+def pin_prices(old_chain, chain, columns):
+    """Keep one published price column on partial ETF sessions; never borrow a quote across contracts."""
+    def contract(row):
+        return row['expiry'], row['strike'], row['cp'], row['contract_code']
+
+    old = {day: {} for day in columns}
+    with open_slice(old_chain) as stream:
+        for row in csv.DictReader(stream):
+            if row['trade_date'] in old:
+                old[row['trade_date']][contract(row)] = row
+
+    patched = chain.with_suffix('.pinned.gz')
+    with open_slice(chain) as src, gzip.open(patched, 'wt', encoding='utf-8', newline='') as dest:
+        reader = csv.DictReader(src)
+        writer = csv.DictWriter(dest, reader.fieldnames, lineterminator='\n')
+        writer.writeheader()
+        for day, rows in groupby(reader, key=lambda r: r['trade_date']):
+            saved = old.get(day)
+            if not saved:
+                writer.writerows(rows)
+                continue
+            keep = columns[day]
+            other = 'settle' if keep == 'close' else 'close'
+            for row in rows:
+                prior = saved.pop(contract(row), None)
+                row[keep] = prior[keep] if prior else ''
+                writer.writerow(row)
+            for row in saved.values():  # Old-only contracts have NO new price for the missing series.
+                row[other] = ''
+                writer.writerow(row)
+    patched.replace(chain)
+
+
 def text_record(fields, row):
     return {k: str(row[k]) if row.get(k) is not None else '' for k in fields}
 
@@ -95,24 +160,62 @@ def write_ledger(path, fields, table):
         writer.writerows(table[d] for d in sorted(table))
 
 
-def merge_market(market, first, end, table, rates, cache, slices, stage):
+def merge_market(market, first, end, table, rates, cache, slices, stage, *, fill_only=False):
     fields = ho_vix30.FIELDS if market == 'ho' else etf_vix30.DAILY_FIELDS
-    readings = (('vix30_pct', 'near_atm_iv30_pct', 'nearest_term_vix_pct', 'nearest_term_atm_iv_pct')
-                if market == 'ho' else ('qvix_estimate_pct', 'legacy_vix30_pct'))
+    required = HO_REQUIRED if market == 'ho' else tuple(ETF_PRICES)
+    readings = (*required, *HO_NEAREST) if market == 'ho' else required
     chain = slices / f'{market}_chain.csv.gz'
-    incoming = (ho_vix30.fetch_days(first, end, rates, cache) if market == 'ho'
-                else etf_vix30.fetch_days(market, first, end, rates, chain))
+    if market == 'ho':
+        incoming = ho_vix30.fetch_days(first, end, rates, cache)
+    else:
+        days = etf_vix30.fetch_sessions(market, first, end, chain)
+        if fill_only and (ROOT / chain.name).is_file():
+            pins = {}
+            for day in days:
+                previous = table.get(day.isoformat(), {})
+                prices = [price for field, price in ETF_PRICES.items() if has_reading(previous, field)]
+                if len(prices) == 1:
+                    pins[day.isoformat()] = prices[0]
+            if pins:
+                pin_prices(ROOT / chain.name, chain, pins)
+        incoming = etf_vix30.chain_days(market, chain, first, end, rates, days)
+    seen = set()
     accepted = {}
     keep = 0
     for row in incoming:
         day = row['trade_date']
-        if not first <= day <= end or day.isoformat() in accepted:
+        if not first <= day <= end or day in seen:
             raise ValueError(f'{market}: 数据源日期越界或重复 {day}')
+        seen.add(day)
+        if day.weekday() >= 5 or (fill_only and day not in rates):
+            continue
         day = day.isoformat()
         record = text_record(fields, row)
         previous = table.get(day, {})
+        if any(record[k] and not has_reading(record, k) for k in readings):
+            raise ValueError(f'{market} {day}: 无效波动率读数')
+        if fill_only and previous:
+            if not any(has_reading(record, k) and not has_reading(previous, k) for k in required):
+                keep += 1
+                continue
+            if market != 'ho' and any(has_reading(previous, k) and
+                                      (not has_reading(record, k) or float(record[k]) != float(previous[k]))
+                                      for k in required):
+                print(f'{market} {day}: 期权链无法复现已有读数，保留原日线及行情。', file=sys.stderr)
+                keep += 1
+                continue
+            if market == 'ho':
+                if has_reading(previous, 'vix30_pct'):
+                    for k in ('status', 'short_expiry', 'long_expiry', 'short_strikes', 'long_strikes'):
+                        record[k] = previous[k]
+                if previous['nearest_dte'] != record['nearest_dte'] and any(has_reading(previous, k) for k in HO_NEAREST):
+                    for k in ('nearest_dte', *HO_NEAREST):
+                        record[k] = previous[k]
+            for k in readings:
+                if has_reading(previous, k):
+                    record[k] = previous[k]
         # A failed / partial download must not erase an already published observation.
-        lost_reading = any(previous.get(k) and not record[k] for k in readings)
+        lost_reading = any(has_reading(previous, k) and not has_reading(record, k) for k in readings)
         lost_chain = int(previous.get('standard_contracts') or 0) > 0 and not int(record.get('standard_contracts') or 0)
         if lost_reading or lost_chain:
             keep += 1
@@ -172,11 +275,14 @@ def rebuild_from_chains(stage):
 
 
 def update(start, end, cache, stage):
-    start = max(start, min(LISTED.values()))
-    if start > end or (start.weekday() >= 5 and start + timedelta(days=7 - start.weekday()) > end):
-        print('区间在上市前或只含周末；未改动文件。')
-        return 0
     tables = {m: load_ledger(ROOT / ledger_name(m)) for m in LISTED}
+    automatic = start is None
+    starts = {m: tail_start(m, tables[m], end) if automatic else max(start, listed)
+              for m, listed in LISTED.items()}
+    start = min(starts.values())
+    if start > end or (start.weekday() >= 5 and start + (7 - start.weekday()) * DAY > end):
+        print('没有待更新的已收盘日期；未改动文件。')
+        return 0
     rates = {date.fromisoformat(d): float(r['shibor_1m_pct']) for table in tables.values()
              for d, r in table.items() if r['shibor_1m_pct'] and str(start) <= d <= str(end)}
     try:
@@ -189,6 +295,7 @@ def update(start, end, cache, stage):
         rate_error = True
     else:
         rate_error = False
+    rates = {d: r for d, r in rates.items() if d.weekday() < 5 and math.isfinite(r)}
     if not rates:
         print('区间内没有 1M Shibor 观测，不能计算；历史文件未改动。')
         return 0
@@ -196,16 +303,29 @@ def update(start, end, cache, stage):
     slices.mkdir()
     changed = False
     failed = rate_error
-    for market in LISTED:
-        first = max(start, LISTED[market])
-        if first > end:
+    for market, first in starts.items():
+        last = end
+        market_rates = rates
+        if automatic:
+            # Observed rates bound what can be valued. Only dated market data below establishes a session.
+            market_rates = {d: r for d, r in rates.items() if first <= d <= end}
+            if not market_rates:
+                continue
+            first, last = min(market_rates), max(market_rates)
+            for day in market_rates:
+                previous = tables[market].get(day.isoformat(), {})
+                if previous.get('shibor_1m_pct') and any(has_reading(previous, k) for k in
+                                                         (HO_REQUIRED + HO_NEAREST if market == 'ho' else ETF_PRICES)):
+                    market_rates[day] = float(previous['shibor_1m_pct'])
+        if first > last:
             continue
-        print(f'读取 {market}: {first}..{end}', flush=True)
+        print(f'读取 {market}: {first}..{last}', flush=True)
         # Isolate each source: a failed market must not discard the other markets or publish half a slice.
         market_stage = stage / market
         market_stage.mkdir()
         try:
-            updated = merge_market(market, first, end, tables[market], rates, cache, slices, market_stage)
+            updated = merge_market(market, first, last, tables[market], market_rates, cache, slices,
+                                   market_stage, fill_only=automatic)
         except (OSError, ValueError, KeyError, BadZipFile) as exc:
             failed = True
             print(f'{market} 未发布，保留原历史：{exc}', file=sys.stderr, flush=True)
@@ -224,20 +344,22 @@ def update(start, end, cache, stage):
 
 
 def main():
-    yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--start', type=date.fromisoformat, help='含此日；默认只算 --end 指定的一天')
-    parser.add_argument('--end', type=date.fromisoformat, help='含此日；默认 UTC 昨天')
+    parser.add_argument('--start', type=date.fromisoformat, help='含此日；不限自动回溯窗口')
+    parser.add_argument('--end', type=date.fromisoformat, help='含此日；只指定 --end 时仅重取该日')
     parser.add_argument('--from-chains', action='store_true', help='离线重算仓库内三只 ETF 的全部历史，不抓取行情')
     parser.add_argument('--ho-cache', type=Path, default=Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache'))
                         / 'ashare-etf-vix' / 'ho', help='中金所月包和交易参数缓存路径')
     args = parser.parse_args()
     if args.from_chains and (args.start or args.end):
         parser.error('--from-chains 重算全部本地历史，不能与日期范围一起使用')
-    end = args.end or yesterday
-    start = args.start or end
-    if start > end or end > datetime.now(timezone.utc).date():
-        parser.error('需要 start <= end <= UTC 今天')
+    now = datetime.now(ho_vix30.BEIJING)
+    cutoff = now.date() if now.time() >= CLOSE else now.date() - DAY
+    start = args.start if args.start else args.end  # No dates: choose each market's own tail under the lock.
+    if (args.end and args.end > now.date()) or (start and start > (args.end or now.date())):
+        parser.error('需要 start <= end <= 北京时间今天')
+    end = min(args.end or cutoff, cutoff)
+    end -= max(0, end.weekday() - 4) * DAY
     if start != end:
         logging.basicConfig(level=logging.INFO, format='%(message)s')
     # Same lock for manual and scheduled runs, regardless of cache configuration.

@@ -69,7 +69,8 @@ class LegacySettlementTests(unittest.TestCase):
         original = {'qvix_estimate_pct': '24', 'legacy_vix30_pct': '23'}
         table = {day: dict(original)}
         incoming = {'trade_date': DAY, 'qvix_estimate_pct': 26.0, 'status': 'front_gt_30d'}
-        with TemporaryDirectory() as tmp, patch('etf_vix30.fetch_days', return_value=[incoming]):
+        with TemporaryDirectory() as tmp, patch('etf_vix30.fetch_sessions', return_value=[DAY]), \
+                patch('etf_vix30.chain_days', return_value=[incoming]):
             root = Path(tmp)
             self.assertFalse(merge_market('588000', DAY, DAY, table, {}, root, root, root))
         self.assertEqual(table[day], original)
