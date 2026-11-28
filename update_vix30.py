@@ -62,21 +62,26 @@ def has_reading(row, field):
         return False
 
 
-def tail_start(market, table, end):
-    """Union of the missing suffixes: stop once each published series has its own anchor."""
+def tail_starts(market, table, end):
+    """First writable date of each required series, not the start of the shared fetch."""
     floor = max(LISTED[market], end - (AUTO_DAYS - 1) * DAY)
-    pending = set(HO_REQUIRED if market == 'ho' else ETF_PRICES)
+    required = HO_REQUIRED if market == 'ho' else ETF_PRICES
+    starts = {}
     day = end
     while day >= floor:
         if day.weekday() < 5 and (row := table.get(day.isoformat())):
-            pending -= {field for field in pending if has_reading(row, field)}
-            if not pending:
-                return day + DAY
+            for field in required:
+                if field not in starts and has_reading(row, field):
+                    starts[field] = day + DAY
+            if len(starts) == len(required):
+                return starts
         day -= DAY
+    pending = sorted(set(required) - starts.keys())
     if floor <= end:
-        print(f'{market}: {", ".join(sorted(pending))} 在最近 {AUTO_DAYS} 个自然日内无有效值；'
+        print(f'{market}: {", ".join(pending)} 在最近 {AUTO_DAYS} 个自然日内无有效值；'
               f'自动更新止于回溯下限 {floor}，更早请指定 --start。', flush=True)
-    return floor
+    starts.update(dict.fromkeys(pending, floor))
+    return starts
 
 
 def open_slice(path):
@@ -116,16 +121,17 @@ def merge_slice(old_path, new_path, output, days, *, check_counts):
             raise ValueError(f'{new_path}: 合约行数与逐日统计不一致')
 
 
-def pin_prices(old_chain, chain, columns):
-    """Keep one published price column on partial ETF sessions; never borrow a quote across contracts."""
+def pin_prices(old_chain, chain, protected, table):
+    """Keep the historical inputs of the read-only ETF series, including an unpriced column."""
     def contract(row):
         return row['expiry'], row['strike'], row['cp'], row['contract_code']
 
-    old = {day: {} for day in columns}
-    with open_slice(old_chain) as stream:
-        for row in csv.DictReader(stream):
-            if row['trade_date'] in old:
-                old[row['trade_date']][contract(row)] = row
+    old = {day: {} for day in protected}
+    if old_chain.is_file():
+        with open_slice(old_chain) as stream:
+            for row in csv.DictReader(stream):
+                if row['trade_date'] in old:
+                    old[row['trade_date']][contract(row)] = row
 
     patched = chain.with_suffix('.pinned.gz')
     with open_slice(chain) as src, gzip.open(patched, 'wt', encoding='utf-8', newline='') as dest:
@@ -134,10 +140,12 @@ def pin_prices(old_chain, chain, columns):
         writer.writeheader()
         for day, rows in groupby(reader, key=lambda r: r['trade_date']):
             saved = old.get(day)
-            if not saved:
+            field = protected.get(day)
+            if field is None or (not saved and has_reading(table.get(day, {}), field)):
+                # Without archived inputs, fresh quotes must reproduce any published value below.
                 writer.writerows(rows)
                 continue
-            keep = columns[day]
+            keep = ETF_PRICES[field]
             other = 'settle' if keep == 'close' else 'close'
             for row in rows:
                 prior = saved.pop(contract(row), None)
@@ -160,7 +168,7 @@ def write_ledger(path, fields, table):
         writer.writerows(table[d] for d in sorted(table))
 
 
-def merge_market(market, first, end, table, rates, cache, slices, stage, *, fill_only=False):
+def merge_market(market, first, end, table, rates, cache, slices, stage, *, targets=None):
     fields = ho_vix30.FIELDS if market == 'ho' else etf_vix30.DAILY_FIELDS
     required = HO_REQUIRED if market == 'ho' else tuple(ETF_PRICES)
     readings = (*required, *HO_NEAREST) if market == 'ho' else required
@@ -169,15 +177,11 @@ def merge_market(market, first, end, table, rates, cache, slices, stage, *, fill
         incoming = ho_vix30.fetch_days(first, end, rates, cache)
     else:
         days = etf_vix30.fetch_sessions(market, first, end, chain)
-        if fill_only and (ROOT / chain.name).is_file():
-            pins = {}
-            for day in days:
-                previous = table.get(day.isoformat(), {})
-                prices = [price for field, price in ETF_PRICES.items() if has_reading(previous, field)]
-                if len(prices) == 1:
-                    pins[day.isoformat()] = prices[0]
+        if targets is not None:
+            pins = {day.isoformat(): field for day in days if len(targets.get(day, ())) == 1
+                    for field in required if field not in targets[day]}
             if pins:
-                pin_prices(ROOT / chain.name, chain, pins)
+                pin_prices(ROOT / chain.name, chain, pins, table)
         incoming = etf_vix30.chain_days(market, chain, first, end, rates, days)
     seen = set()
     accepted = {}
@@ -187,28 +191,35 @@ def merge_market(market, first, end, table, rates, cache, slices, stage, *, fill
         if not first <= day <= end or day in seen:
             raise ValueError(f'{market}: 数据源日期越界或重复 {day}')
         seen.add(day)
-        if day.weekday() >= 5 or (fill_only and day not in rates):
+        wanted = required if targets is None else targets.get(day, ())
+        if day.weekday() >= 5 or not wanted:
             continue
         day = day.isoformat()
         record = text_record(fields, row)
         previous = table.get(day, {})
         if any(record[k] and not has_reading(record, k) for k in readings):
             raise ValueError(f'{market} {day}: 无效波动率读数')
-        if fill_only and previous:
-            if not any(has_reading(record, k) and not has_reading(previous, k) for k in required):
+        if targets is not None:
+            protected = [k for k in required if k not in wanted]
+            # A new session can have diagnostics alone if both series are due. An incidental
+            # result from outside its own tail must not create or replace a historical row.
+            if (previous or protected) and not any(has_reading(record, k) for k in wanted):
                 keep += 1
                 continue
-            if market != 'ho' and any(has_reading(previous, k) and
-                                      (not has_reading(record, k) or float(record[k]) != float(previous[k]))
-                                      for k in required):
-                print(f'{market} {day}: 期权链无法复现已有读数，保留原日线及行情。', file=sys.stderr)
+            if market != 'ho' and any(bool(record[k]) != has_reading(previous, k) or
+                                      (record[k] and float(record[k]) != float(previous[k])) for k in protected):
+                print(f'{market} {day}: 期权链无法复现保留列，保留原日线及行情。', file=sys.stderr)
                 keep += 1
                 continue
             if market == 'ho':
-                if has_reading(previous, 'vix30_pct'):
+                for field, nearest in zip(HO_REQUIRED, HO_NEAREST):
+                    if field in protected:
+                        record[field] = record[nearest] = ''  # Restore published values below, never new ones.
+                if 'vix30_pct' in protected:
                     for k in ('status', 'short_expiry', 'long_expiry', 'short_strikes', 'long_strikes'):
-                        record[k] = previous[k]
-                if previous['nearest_dte'] != record['nearest_dte'] and any(has_reading(previous, k) for k in HO_NEAREST):
+                        record[k] = previous.get(k, '')
+                if (previous.get('nearest_dte') != record['nearest_dte']
+                        and any(has_reading(previous, k) for k in HO_NEAREST)):
                     for k in ('nearest_dte', *HO_NEAREST):
                         record[k] = previous[k]
             for k in readings:
@@ -276,8 +287,8 @@ def rebuild_from_chains(stage):
 
 def update(start, end, cache, stage):
     tables = {m: load_ledger(ROOT / ledger_name(m)) for m in LISTED}
-    automatic = start is None
-    starts = {m: tail_start(m, tables[m], end) if automatic else max(start, listed)
+    tails = {m: tail_starts(m, t, end) for m, t in tables.items()} if start is None else {}
+    starts = {m: min(tails[m].values()) if tails else max(start, listed)
               for m, listed in LISTED.items()}
     start = min(starts.values())
     if start > end or (start.weekday() >= 5 and start + (7 - start.weekday()) * DAY > end):
@@ -306,16 +317,21 @@ def update(start, end, cache, stage):
     for market, first in starts.items():
         last = end
         market_rates = rates
-        if automatic:
+        targets = None  # Explicit backfill may correct either series throughout the requested range.
+        if tails:
             # Observed rates bound what can be valued. Only dated market data below establishes a session.
             market_rates = {d: r for d, r in rates.items() if first <= d <= end}
             if not market_rates:
                 continue
             first, last = min(market_rates), max(market_rates)
+            targets = {}
             for day in market_rates:
                 previous = tables[market].get(day.isoformat(), {})
-                if previous.get('shibor_1m_pct') and any(has_reading(previous, k) for k in
-                                                         (HO_REQUIRED + HO_NEAREST if market == 'ho' else ETF_PRICES)):
+                targets[day] = {k for k, begin in tails[market].items()
+                                if begin <= day and not has_reading(previous, k)}
+                if previous.get('shibor_1m_pct') and (
+                        len(targets[day]) < len(tails[market]) or
+                        (market == 'ho' and any(has_reading(previous, k) for k in HO_NEAREST))):
                     market_rates[day] = float(previous['shibor_1m_pct'])
         if first > last:
             continue
@@ -325,7 +341,7 @@ def update(start, end, cache, stage):
         market_stage.mkdir()
         try:
             updated = merge_market(market, first, last, tables[market], market_rates, cache, slices,
-                                   market_stage, fill_only=automatic)
+                                   market_stage, targets=targets)
         except (OSError, ValueError, KeyError, BadZipFile) as exc:
             failed = True
             print(f'{market} 未发布，保留原历史：{exc}', file=sys.stderr, flush=True)

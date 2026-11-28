@@ -233,6 +233,41 @@ class DailyCLITests(unittest.TestCase):
         for m in recovered:
             self.assertEqual(self.ledger(m)[self.fri], recovered[m])
 
+    def test_crossed_tails_only_publish_the_series_due_on_thursday(self):
+        wed, thu, fri = '2026-11-25', self.thu, self.fri
+        q, legacy = 'qvix_estimate_pct', 'legacy_vix30_pct'
+        self.seed('159915', {wed: (None, 1), thu: (None, None), fri: (1, None)})  # Only close is due Thu.
+        self.seed('588000', {wed: (1, None), fri: (None, 1)})  # Only settlement is due; no Thu chain yet.
+        self.seed('ho', {wed: (None, 20), thu: (None, None), fri: (25, None)})  # Only ATM is due.
+        self.seed('510050', {fri: (1, 1)})
+        before = {m: self.ledger(m) for m in updater.LISTED}
+        self.supply(thu)
+        self.feed['159915'][thu] = (2, None)
+        self.feed['588000'][thu] = (None, 2)
+        self.feed['ho'][thu] = (25, None)
+        self.cli()
+        self.assertEqual(self.ledger('159915')[thu][legacy], '')
+        for m in before:
+            self.assertEqual(self.ledger(m), before[m])
+        self.assertFalse((self.root / updater.BUNDLE).exists())
+
+        self.supply(thu)  # Both readings now computable on the incoming feed.
+        self.cli()
+        saved = {m: self.ledger(m) for m in before}
+        for m, wanted, protected in [('159915', q, legacy), ('588000', legacy, q),
+                                     ('ho', 'near_atm_iv30_pct', 'vix30_pct')]:
+            self.assertGreater(float(saved[m][thu][wanted]), 0)
+            self.assertEqual(saved[m][thu][protected], '')
+            self.assertEqual(saved[m][fri], before[m][fri])
+        self.assertEqual(saved['ho'][thu]['status'], before['ho'][thu]['status'])
+        self.cli('--from-chains')
+        for m in saved:
+            self.assertEqual(self.ledger(m), saved[m])  # Same blanks, values, tenors and coverage diagnostics.
+
+        self.cli('--end', thu)  # An explicit correction may use the very same quotes for both series.
+        for m in ('159915', '588000'):
+            self.assertTrue(all(self.ledger(m)[thu][k] for k in (q, legacy)))
+
     def test_ho_nearest_or_one_fixed_tenor_does_not_hide_other_fixed_tenor(self):
         for m in etf_vix30.LISTING_DATES:
             self.seed(m, {self.fri: (1, 1)})
