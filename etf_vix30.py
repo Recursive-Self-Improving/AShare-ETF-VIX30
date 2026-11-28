@@ -157,9 +157,9 @@ def fetch_sessions(etf, start, end, chain_path):
     if etf == '159915':
         days, _, _, _ = fetch_chinext.fetch_chain(start, end, chain_path)
         return days
-    verified, _, _, _, _, calendar = fetch_sse_etf.fetch_chain(etf, start, end, chain_path)
+    verified, _, _, _, _, bar_days = fetch_sse_etf.fetch_chain(etf, start, end, chain_path)
     # Keep 510050 diagnostics for observed sessions without a verified standard strip.
-    return calendar if etf == '510050' else verified
+    return bar_days if etf == '510050' else verified
 
 
 def fetch_days(etf, start, end, rates, chain_path):

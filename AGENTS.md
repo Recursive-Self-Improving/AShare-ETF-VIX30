@@ -5,6 +5,8 @@
 - `vix_reports.py` embeds `vix_chart.js` in standalone HTML; keep the JavaScript in `update_vix30.py`'s bundle source list so the ZIP can regenerate the charts offline.
 - The six ETF panels use `legacy_vix30_pct` (settlement, strictly fixed 30 days) and `qvix_estimate_pct` (close, SSE roll), never one as a fallback for the other. Use the same sessions and axis limits within each ETF pair; forum overlays belong only in the local comparison, not Pages or the bundle.
 - For SSE 510050, an option security ID survives its M-to-A dividend adjustment. Use dated disclosures to cut off that ID's standard settlement history before the adjustment date.
+- The Shanghai TDX archive calendar locates disclosures and expiries, not ETF sessions. An option bar on an SSE-identified security ID establishes activity even when that contract cannot price the standard strip.
+- When pinning prices, contract code and (expiry, numeric strike, side) must identify each other within a session. On conflict retain the day's ledger, chain and coverage together.
 - A push authenticated with `GITHUB_TOKEN` does not trigger the Pages `push` workflow. The updater calls the reusable Pages workflow after a successful push, and Pages checks out the default branch rather than the updater's original SHA.
 - OptBBS `k.csv` and AKShare `observations.csv` are the same reference lineage. The first OHLC column (zero-based) is 1 for 50ETF, 71 for CYB, 83 for KCB. Validate paired closes; never train on or fill from that feed. Synchronized index snapshots are required for intraday OHLC.
 - In Tongdaxin's 32-byte ETF option bar the OHLC close at byte 16 is distinct from settlement at byte 28. Retain both and leave absent closes blank.

@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import etf_vix30
@@ -80,7 +81,7 @@ class HistoryTests(unittest.TestCase):
                 archive.writestr(new, RECORD.pack(sessions[1], 0, 0, 0, missing_close, 0, 0, .12))
         with ZipFile(archive_bytes) as archive:
             cutoffs = adjustment_cutoffs(metadata, [(eve, ex)])
-            rows, _, accepted = chain('510050', archive, calendar, members, sessions, metadata, {}, cutoffs)
+            rows, _, accepted, _ = chain('510050', archive, calendar, members, sessions, metadata, {}, cutoffs)
         self.assertEqual(accepted, sessions)
         with TemporaryDirectory() as tmp:
             out = Path(tmp) / 'chain.csv.gz'
@@ -92,8 +93,27 @@ class HistoryTests(unittest.TestCase):
                          [(eve.isoformat(), '0.1000', str(10000000 + i), '0.0800') for i in range(4)] +
                          [(ex.isoformat(), '0.1200', str(10000010 + i), '') for i in range(4)])
 
+    def test_510050_diagnostics_require_a_bar_on_an_identified_etf_contract(self):
+        first, last = date(2023, 11, 6), date(2023, 11, 9)
+        rates = {first + timedelta(days=i): 1.39 for i in range(4)}
+        disclosed = {'10000001': ('C', '2312', 'M', '02500'),
+                     '10000002': ('P', '2312', 'A', '02500'),
+                     '10000003': ('P', '2406', 'M', '03000')}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with ZipFile(root / 'shqqday.zip', 'w') as archive:
+                for code, days in [('10000001', [20231106]), ('10000002', [20231107]), ('10000003', [20231108]),
+                                   ('10009999', [20231109, 20231227])]:  # Another ETF; Dec 27 resolves the Dec expiry.
+                    archive.writestr(f'8#{code}.day', b''.join(RECORD.pack(d, 0, 0, 0, .1, 1, 0, .1) for d in days))
+            with patch('fetch_sse_etf.CACHE', root), patch('fetch_sse_etf.action_days', return_value=[]), \
+                    patch('fetch_sse_etf.risk_snapshot', return_value=disclosed), \
+                    patch('fetch_sse_etf.future_expiries', side_effect=ValueError('June expiry unavailable')):
+                rows = etf_vix30.fetch_days('510050', first, last, rates, root / '510050_chain.csv.gz')
+        self.assertEqual([(r['trade_date'], r['status'], r['standard_contracts']) for r in rows],
+                         [(first + timedelta(days=i), 'missing_chain', 0) for i in range(3)])
 
-def fixture_chain(path, market, sessions):
+
+def fixture_chain(path, market, sessions, *, contract_terms=None):
     """Four identified contracts, one exact-30-day tenor; the two price columns vary independently."""
     with gzip.open(path, 'wt', newline='') as stream:
         writer = csv.writer(stream, lineterminator='\n')
@@ -103,7 +123,10 @@ def fixture_chain(path, market, sessions):
             for i, (k, cp, mark) in enumerate(((90, 'P', 1), (100, 'C', 4), (100, 'P', 3), (110, 'C', 1))):
                 # With this put at 20 the settlement forward falls below the lowest strike: no legacy VIX.
                 settlement = (20 if i == 2 else 1) if settle is None else mark * settle
-                writer.writerow((day, expiry, k, cp, settlement, f'{expiry}/{i}', '' if close is None else mark * close))
+                code = f'{expiry}/{i}'
+                if contract_terms is not None:
+                    k, code = contract_terms(day, k, code)
+                writer.writerow((day, expiry, k, cp, settlement, code, '' if close is None else mark * close))
     if market == '159915':
         with coverage_path(path).open('w', newline='') as stream:
             writer = csv.writer(stream)
@@ -168,14 +191,14 @@ class DailyCLITests(unittest.TestCase):
             'except BaseException:\n    import os, traceback\n    traceback.print_exc()\n    os._exit(2)\n')
         self.feed = dict(now='2026-11-28T08:05:00+08:00', failed=[], rates={}, **{m: {} for m in updater.LISTED})
 
-    def seed(self, market, marks):
+    def seed(self, market, marks, *, contract_terms=None):
         sessions = {date.fromisoformat(d): pair for d, pair in marks.items()}
         if market == 'ho':
             fields = ho_vix30.FIELDS
             rows = [fixture_ho(d, pair, 1.39) for d, pair in sessions.items()]
         else:
             path = self.root / f'{market}_chain.csv.gz'
-            fixture_chain(path, market, sessions)
+            fixture_chain(path, market, sessions, contract_terms=contract_terms)
             fields = etf_vix30.DAILY_FIELDS
             rows = etf_vix30.chain_days(market, path, date.min, date.max, dict.fromkeys(sessions, 1.39), sessions)
         updater.write_ledger(self.root / updater.ledger_name(market), fields,
@@ -198,6 +221,43 @@ class DailyCLITests(unittest.TestCase):
 
     def ledger(self, market):
         return updater.load_ledger(self.root / updater.ledger_name(market))
+
+    def test_contract_conflicts_keep_only_the_affected_dates_and_their_source_rows(self):
+        mon, tue, wed = '2026-11-23', '2026-11-24', '2026-11-25'
+
+        def archived_terms(day, strike, code):
+            if strike == 110:  # Last contract in the slice: no earlier rows may leak on conflict.
+                return {tue: ('110.00', code), wed: (110, 'former-id'), self.thu: (109, code)}.get(
+                    day.isoformat(), (strike, code))
+            return strike, code
+
+        self.seed('159915', {mon: (1, 1), tue: (1, None), wed: (1, None), self.thu: (1, None)},
+                  contract_terms=archived_terms)
+        for m in ('510050', '588000', 'ho'):
+            self.seed(m, {self.fri: (1, 1)})
+        chain = self.root / '159915_chain.csv.gz'
+        coverage = coverage_path(chain)
+        with coverage.open('a') as f:  # Old-only unused listing: detects accidental coverage replacement.
+            print(f'{self.thu},2027-04-28,2', file=f)
+
+        def held_rows(path):
+            with updater.open_slice(path) as stream:
+                return [r for r in csv.DictReader(stream) if r['trade_date'] in (wed, self.thu)]
+
+        before = self.ledger('159915')
+        quotes, listings = held_rows(chain), held_rows(coverage)
+        self.supply(tue, wed, self.thu, self.fri)
+        self.cli()
+        after = self.ledger('159915')
+        for d in (wed, self.thu):  # Same slot / different ID; same ID / different slot.
+            self.assertEqual(after[d], before[d])
+        self.assertEqual((held_rows(chain), held_rows(coverage)), (quotes, listings))
+        for d in (tue, self.fri):  # Equivalent strike format, and a new session after both conflicts.
+            self.assertTrue(after[d]['qvix_estimate_pct'])
+        self.cli('--from-chains')
+        self.assertEqual(self.ledger('159915'), after)
+        self.cli('--end', wed)  # Explicit correction can replace the entire session with the new IDs.
+        self.assertTrue(self.ledger('159915')[wed]['qvix_estimate_pct'])
 
     def test_missed_whole_sessions_but_not_older_holes_or_weekend(self):
         old, anchor, wed = '2026-11-20', '2026-11-24', '2026-11-25'

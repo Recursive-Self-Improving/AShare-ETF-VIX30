@@ -121,18 +121,40 @@ def merge_slice(old_path, new_path, output, days, *, check_counts):
             raise ValueError(f'{new_path}: 合约行数与逐日统计不一致')
 
 
-def pin_prices(old_chain, chain, protected, table):
-    """Keep the historical inputs of the read-only ETF series, including an unpriced column."""
-    def contract(row):
-        return row['expiry'], row['strike'], row['cp'], row['contract_code']
+def _pinned_session(archived, fresh, keep):
+    """Join complementary prices only when contract codes and option slots agree for the whole date."""
+    other = 'settle' if keep == 'close' else 'close'
+    quotes = {}
+    slot_by_code = {}
+    for rows, price, blank in ((archived, keep, other), (fresh, other, keep)):
+        seen = set()
+        for row in rows:
+            slot = row['expiry'], float(row['strike']), row['cp']
+            code = row['contract_code']
+            if slot in seen or slot_by_code.setdefault(code, slot) != slot:
+                return None
+            seen.add(slot)
+            prior = quotes.get(slot)
+            if prior is None:
+                row[blank] = ''  # One-sided contract: no quote from the other source.
+                quotes[slot] = row
+            elif prior['contract_code'] != code:
+                return None
+            else:
+                prior[price] = row[price]
+    return quotes.values()
 
-    old = {day: {} for day in protected}
+
+def pin_prices(old_chain, chain, protected, table):
+    """Stage complete, unambiguous sessions; return dates whose ledger, chain and coverage must stay intact."""
+    old = {day: [] for day in protected}
     if old_chain.is_file():
         with open_slice(old_chain) as stream:
             for row in csv.DictReader(stream):
-                if row['trade_date'] in old:
-                    old[row['trade_date']][contract(row)] = row
+                if (saved := old.get(row['trade_date'])) is not None:
+                    saved.append(row)
 
+    conflicts = set()
     patched = chain.with_suffix('.pinned.gz')
     with open_slice(chain) as src, gzip.open(patched, 'wt', encoding='utf-8', newline='') as dest:
         reader = csv.DictReader(src)
@@ -145,16 +167,14 @@ def pin_prices(old_chain, chain, protected, table):
                 # Without archived inputs, fresh quotes must reproduce any published value below.
                 writer.writerows(rows)
                 continue
-            keep = ETF_PRICES[field]
-            other = 'settle' if keep == 'close' else 'close'
-            for row in rows:
-                prior = saved.pop(contract(row), None)
-                row[keep] = prior[keep] if prior else ''
-                writer.writerow(row)
-            for row in saved.values():  # Old-only contracts have NO new price for the missing series.
-                row[other] = ''
-                writer.writerow(row)
+            pinned = _pinned_session(saved, rows, ETF_PRICES[field])
+            if pinned is None:
+                conflicts.add(date.fromisoformat(day))
+                print(f'{chain.name} {day}: 合约代码与档位冲突，保留该日原记录。', file=sys.stderr)
+            else:
+                writer.writerows(pinned)
     patched.replace(chain)
+    return conflicts
 
 
 def text_record(fields, row):
@@ -173,6 +193,7 @@ def merge_market(market, first, end, table, rates, cache, slices, stage, *, targ
     required = HO_REQUIRED if market == 'ho' else tuple(ETF_PRICES)
     readings = (*required, *HO_NEAREST) if market == 'ho' else required
     chain = slices / f'{market}_chain.csv.gz'
+    conflicts = set()
     if market == 'ho':
         incoming = ho_vix30.fetch_days(first, end, rates, cache)
     else:
@@ -181,18 +202,18 @@ def merge_market(market, first, end, table, rates, cache, slices, stage, *, targ
             pins = {day.isoformat(): field for day in days if len(targets.get(day, ())) == 1
                     for field in required if field not in targets[day]}
             if pins:
-                pin_prices(ROOT / chain.name, chain, pins, table)
+                conflicts = pin_prices(ROOT / chain.name, chain, pins, table)
         incoming = etf_vix30.chain_days(market, chain, first, end, rates, days)
     seen = set()
     accepted = {}
-    keep = 0
+    keep = len(conflicts)
     for row in incoming:
         day = row['trade_date']
         if not first <= day <= end or day in seen:
             raise ValueError(f'{market}: 数据源日期越界或重复 {day}')
         seen.add(day)
         wanted = required if targets is None else targets.get(day, ())
-        if day.weekday() >= 5 or not wanted:
+        if day.weekday() >= 5 or not wanted or day in conflicts:
             continue
         day = day.isoformat()
         record = text_record(fields, row)

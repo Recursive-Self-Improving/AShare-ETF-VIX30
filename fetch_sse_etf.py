@@ -304,15 +304,23 @@ def chain(etf, archive, calendar, members, requested, metadata, listings, cutoff
             print(f'Skipping unavailable SSE maturities: {error}', file=sys.stderr)
 
     first, last = requested[0], requested[-1]
+    wanted = set(requested)
+    bar_days = set()
     bad = set()
     rows = []
     zeros = 0
     active = {}
     observed = {ymd(day): {} for day in metadata}
     horizons = {month: max(manifest) for month, manifest in checks.items()}
-    for code, (cp, month, _, strike) in standard.items():
-        if month not in expiries:
+    for code in standard.keys() | adjusted:
+        member = members.get(code)
+        bars = RECORD.iter_unpack(archive.read(member)) if member else ()
+        fields = standard.get(code)
+        if fields is None or fields[1] not in expiries:
+            # An adjusted contract or an unresolved expiry still identifies its ETF's session.
+            bar_days.update(r[0] for r in bars if r[0] in wanted)
             continue
+        cp, month, _, strike = fields
         expiry = expiries[month]
         cutoff = cutoffs.get(code, expiry + 1)
         # The last disclosure without this listed contract bounds a potentially
@@ -321,9 +329,9 @@ def chain(etf, archive, calendar, members, requested, metadata, listings, cutoff
         first_seen = next((day for day, codes in manifest.items() if code in codes), expiry)
         preceding = max((day for day, codes in manifest.items()
                          if day < first_seen and code not in codes), default=0)
-        member = members.get(code)
-        prices = [(row[0], row[4], row[7]) for row in RECORD.iter_unpack(archive.read(member))] if member else []
+        prices = [(r[0], r[4], r[7]) for r in bars]
         dates = {day for day, _, _ in prices}
+        bar_days.update(wanted.intersection(dates))  # Includes this ID's post-adjustment bars, never their prices.
         if len(dates) != len(prices) or any(day > expiry for day in dates):
             raise ValueError(f'TDX lifecycle does not match SSE expiry/calendar: {code}, expiry {expiry}')
         # Records can precede the first sampled disclosure. If the first
@@ -365,12 +373,12 @@ def chain(etf, archive, calendar, members, requested, metadata, listings, cutoff
     # that session has only three; its expiry-day listings are for the chain,
     # never for the VIX calculation. Do not silently skip any other maturity.
     expiry_days = set(expiries.values())
-    accepted = {day for day in requested
+    accepted = {day for day in bar_days
                 if day not in bad and len(active.get(day, ())) == (3 if day in expiry_days else 4)}
-    if skipped := set(requested) - accepted:
+    if skipped := bar_days - accepted:
         print(f'Skipping {len(skipped)} SSE sessions without verified standard strips '
               f'({as_date(min(skipped))}..{as_date(max(skipped))})', file=sys.stderr)
-    return sorted(row for row in rows if row[0] in accepted), zeros, sorted(accepted)
+    return sorted(row for row in rows if row[0] in accepted), zeros, sorted(accepted), sorted(bar_days)
 
 
 def fetch_chain(etf, start, end, out, write_empty=True):
@@ -378,7 +386,7 @@ def fetch_chain(etf, start, end, out, write_empty=True):
     (market_cache(etf) / 'risk').mkdir(parents=True, exist_ok=True)
     (market_cache(etf) / 'listing').mkdir(parents=True, exist_ok=True)
     path = CACHE / 'shqqday.zip'
-    rows, zeros, accepted, requested, metadata, listings = [], 0, [], [], {}, {}
+    rows, zeros, accepted, bar_days, metadata, listings = [], 0, [], [], {}, {}
     if start <= end:
         if not path.is_file():
             download(path)
@@ -396,10 +404,11 @@ def fetch_chain(etf, start, end, out, write_empty=True):
         requested, metadata, listings, cutoffs = snapshots(etf, calendar, single_session, start, end)
         if requested:
             with zipfile.ZipFile(path) as archive:
-                rows, zeros, accepted = chain(etf, archive, calendar, members, requested, metadata, listings, cutoffs)
+                rows, zeros, accepted, bar_days = chain(etf, archive, calendar, members, requested, metadata,
+                                                       listings, cutoffs)
     if accepted or write_empty:
         write_chain(out, rows)
-    return list(map(as_date, accepted)), len(rows), zeros, len(metadata), len(listings), list(map(as_date, requested))
+    return list(map(as_date, accepted)), len(rows), zeros, len(metadata), len(listings), list(map(as_date, bar_days))
 
 
 def write_chain(path, rows):
