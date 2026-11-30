@@ -1,4 +1,6 @@
 import csv
+import json
+import re
 import gzip
 import unittest
 from datetime import date
@@ -9,7 +11,7 @@ from zipfile import ZipFile
 
 from fetch_sse_etf import RECORD, adjustment_cutoffs, chain
 from update_vix30 import merge_slice
-from vix_reports import write_reports
+from vix_reports import write_etf_charts, write_reports
 
 
 class HistoryTests(unittest.TestCase):
@@ -47,6 +49,27 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual([(r['510050_legacy_vix30_pct'], r['510050_qvix_estimate_pct'],
                                r['159915_qvix_estimate_pct']) for r in rows],
                              [('18.4', '18.9', ''), ('20.1', '', ''), ('', '', '19.2')])
+            page = (root / 'three_markets_vix30.html').read_text(encoding='utf-8')
+            panels = re.findall(r'<section class="chart".*?</section>', page, re.S)
+            self.assertEqual([re.search(r'<span class="code">(\d+)', p)[1] for p in panels],
+                             ['510050', '588000', '159915'])
+            payloads = [json.loads(re.search(r'class="chart-data">(.*?)</script>', p)[1]) for p in panels]
+            # Each panel holds legacy then new as separate series; neither fills the other's gaps.
+            self.assertEqual(payloads[0]['rows'], [[first, 18.4, 18.9], [old_only, 20.1, None], [empty, None, None]])
+            self.assertEqual(payloads[2]['rows'], [[last, None, 19.2]])
+            self.assertEqual(payloads[1]['rows'], [])
+
+    def test_local_comparison_overlays_forum_close_in_each_of_three_panels(self):
+        rows = {m: [{'trade_date': '2024-01-02', 'legacy_vix30_pct': 20, 'qvix_estimate_pct': 21,
+                     'forum_close_pct': 22}] for m in ('510050', '159915', '588000')}
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'chart.html'
+            write_etf_charts(out, rows, 'mirror')
+            panels = re.findall(r'<section class="chart".*?</section>', out.read_text(encoding='utf-8'), re.S)
+        self.assertEqual(len(panels), 3)
+        for panel in panels:
+            self.assertEqual(panel.count('data-series='), 3)
+            self.assertIn('[["2024-01-02",20.0,21.0,22.0]]', panel)
 
     def test_sse_chain_keeps_standard_settlements_and_closes_across_an_adjustment(self):
         from fetch_sse_etf import write_chain

@@ -216,7 +216,7 @@ def arguments(argv):
     parser.add_argument('--offline', action='store_true', help='never fetch a missing local input')
     parser.add_argument('--references-only', action='store_true', help='check source agreement without estimates')
     parser.add_argument('--details', type=Path, help='create a new local per-date comparison CSV')
-    parser.add_argument('--chart', type=Path, help='create six local charts: old and new estimates vs published closes')
+    parser.add_argument('--chart', type=Path, help='create three local charts: old and new estimates vs published closes')
     args = parser.parse_args(argv)
     if args.chart and args.references_only:
         parser.error('--chart requires estimates')

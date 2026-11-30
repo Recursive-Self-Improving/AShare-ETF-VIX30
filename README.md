@@ -1,6 +1,6 @@
 # 三只 ETF 的 QVIX：从期权行情复算，和论坛收盘对账
 
-目标是期权论坛的 [50ETF QVIX](https://1.optbbs.com/s/vix.shtml?50ETF)、[创业板 QVIX](https://1.optbbs.com/s/vix.shtml?CYB)、[科创板 QVIX](https://1.optbbs.com/s/vix.shtml?KCB)。打开 **`three_markets_vix30.html`** 查看六图：先旧版、再新版，每组按上证50ETF、科创50ETF、创业板 ETF 排列。同一 ETF 的两图使用同一组交易日和纵轴刻度。`three_markets_vix30.csv` 中，`*_legacy_vix30_pct` 为旧版结算价固定 30 天类 VIX，`*_qvix_estimate_pct` 为新版期权收盘价 QVIX 估算。两者均为年化百分数，不是论坛发布值。例：`20` 表示 20%，误差 `+1` 是高出 1 个波动率点。HO 保持独立。
+目标是期权论坛的 [50ETF QVIX](https://1.optbbs.com/s/vix.shtml?50ETF)、[创业板 QVIX](https://1.optbbs.com/s/vix.shtml?CYB)、[科创板 QVIX](https://1.optbbs.com/s/vix.shtml?KCB)。打开 **`three_markets_vix30.html`** 查看三图：按上证50ETF、科创50ETF、创业板 ETF 排列，每图把旧版（橙）与新版（蓝）画在同一组交易日和纵轴上。顶部可切换近 1／3／5 年或全部，纵轴随可见区间重算。`three_markets_vix30.csv` 中，`*_legacy_vix30_pct` 为旧版结算价固定 30 天类 VIX，`*_qvix_estimate_pct` 为新版期权收盘价 QVIX 估算。两者均为年化百分数，不是论坛发布值。例：`20` 表示 20%，误差 `+1` 是高出 1 个波动率点。HO 保持独立。
 
 ## 算法证据与实现
 
@@ -26,7 +26,7 @@ python3 etf_vix30.py 159915 --chain 159915_chain.csv.gz --end 2024-09-30 --out /
 python3 qvix_compare.py --chart qvix_vs_optbbs.html --details /tmp/qvix-errors.csv
 ```
 
-最后一条才读取参考数据：逐市场、逐日对齐，给出配对数、缺失数、偏差（复算减发布）、MAE、RMSE、最大绝对误差所在日。新生成的 `qvix_vs_optbbs.html` 按相同顺序画六张图，每张保留对应 ETF 的论坛收盘作虚线参考；拖动可独立缩放，悬停看同日数值。本地图与明细写到**新路径**，不随 Pages 发布。只选固定镜像可加 `--reference mirror`；若已有文件，`--offline --raw-file /path/to/k.csv --mirror-dir /path/to/qvix-group` 不访问网络。
+最后一条才读取参考数据：逐市场、逐日对齐，给出配对数、缺失数、偏差（复算减发布）、MAE、RMSE、最大绝对误差所在日。新生成的 `qvix_vs_optbbs.html` 按相同顺序画三张图，每张在新旧两版之外保留对应 ETF 的论坛收盘作虚线参考；拖动可独立缩放，悬停看同日数值。本地图与明细写到**新路径**，不随 Pages 发布。只选固定镜像可加 `--reference mirror`；若已有文件，`--offline --raw-file /path/to/k.csv --mirror-dir /path/to/qvix-group` 不访问网络。
 
 数据对账依据：
 
@@ -82,7 +82,7 @@ python3 update_vix30.py --start 2000-01-01   # 从可用的最早一日回填至
 
 首次在仓库的 **Settings → Pages → Build and deployment** 中将 **Source** 设为 **GitHub Actions**，然后在默认分支手动运行 **Deploy GitHub Pages**。此后，定时更新提交数据时会直接调用发布流程；`master` 上的报表变动也会触发发布。若分支保护禁止 Actions 直接推送，更新任务将无法保存历史。
 
-Pages 根路径展示三只 ETF 的新旧六图，不含论坛原始行情；`ho_vix30.html` 是独立 HO 图表，`three_markets_vix30.csv` 是 ETF 新旧估计值的对照数据。
+Pages 根路径展示三只 ETF 的新旧对照三图，不含论坛原始行情；`ho_vix30.html` 是独立 HO 图表，`three_markets_vix30.csv` 是 ETF 新旧估计值的对照数据。
 
 ## 能回到哪一天
 
