@@ -1,0 +1,168 @@
+"""Public entry points and publication boundaries. No network or in-place rebuilds."""
+import csv
+import gzip
+import io
+import subprocess
+import sys
+import unittest
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import etf_vix30
+import fetch_chinext
+import ho_vix30
+import update_vix30 as updater
+from vix30 import history
+
+DAY = date(2024, 3, 4)
+HEADER = 'trade_date,expiry,strike,cp,settle,contract_code,close\n'
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.stage = self.root / 'staging'
+        self.stage.mkdir()
+        self.errors = io.StringIO()
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        contexts.enter_context(patch.object(updater, 'ROOT', self.root))
+        contexts.enter_context(patch.object(updater, 'build_bundle'))
+        contexts.enter_context(redirect_stdout(io.StringIO()))
+        contexts.enter_context(redirect_stderr(self.errors))
+
+    def update(self, rates, etfs, ho=()):
+        with (patch.object(ho_vix30, 'rates_by_day', side_effect=rates),
+              patch.object(ho_vix30, 'fetch_days', return_value=ho),
+              patch.object(etf_vix30, 'fetch_days', side_effect=etfs)):
+            return updater.update(DAY, DAY, self.root, self.stage)
+
+    def test_bad_chain_count_does_not_publish_any_part_of_that_market(self):
+        def fetch(market, first, end, rates, path):
+            if market == '159915':
+                return []
+            with gzip.open(path, 'wt') as f:
+                f.write(HEADER + f'{DAY},2024-04-24,2.1,P,0.12,1,0.1\n')
+            return [dict(trade_date=DAY, etf=market, status='front_gt_30d', qvix_estimate_pct=22,
+                         shibor_1m_pct=rates[DAY], standard_contracts=2 if market == '588000' else 1)]
+
+        ledger = self.root / updater.ledger_name('588000')
+        old = 'trade_date,shibor_1m_pct,qvix_estimate_pct\n2024-03-04,1.8,20\n'
+        ledger.write_text(old)
+        self.assertEqual(self.update(lambda *_: {DAY: 2}, fetch), 1)
+        self.assertIn('588000 未发布', self.errors.getvalue())
+        self.assertEqual(ledger.read_text(), old)
+        self.assertFalse((self.root / '588000_chain.csv.gz').exists())
+        self.assertTrue((self.root / '510050_chain.csv.gz').is_file())
+        with (self.root / 'three_markets_vix30.csv').open(encoding='utf-8-sig', newline='') as f:
+            row, = csv.DictReader(f)
+        self.assertEqual((row['510050_qvix_estimate_pct'], row['588000_qvix_estimate_pct']), ('22', '20'))
+
+    def test_failed_rate_feed_uses_only_same_day_history_and_still_reports_failure(self):
+        ledger = self.root / updater.ledger_name('ho')
+        ledger.write_text('trade_date,shibor_1m_pct\n2024-03-01,3\n2024-03-04,1.75\n')
+        calls = []
+
+        def fetch(market, first, end, rates, path):
+            calls.append((market, dict(rates)))
+            return []
+
+        self.assertEqual(self.update(OSError('offline'), fetch), 1)
+        self.assertEqual(calls, [(m, {DAY: 1.75}) for m in etf_vix30.LISTING_DATES])
+        self.assertEqual(list(self.root.glob('*.html')), [])
+
+    def test_no_rate_observations_means_no_download_or_publication(self):
+        self.assertEqual(self.update(lambda *_: {}, AssertionError('unexpected fetch')), 0)
+        self.assertEqual(list(self.root.iterdir()), [self.stage])
+
+    def test_invalid_fetch_does_not_leave_partial_ledger(self):
+        temp = self.stage / 'market'
+        temp.mkdir()
+        rows = [dict(trade_date=DAY, status='exact_30d', vix30_pct=20)] * 2
+        table = {}
+        with patch.object(ho_vix30, 'fetch_days', return_value=rows), self.assertRaises(ValueError):
+            updater.merge_market('ho', DAY, DAY, table, {}, self.root, self.stage, temp)
+        self.assertEqual(table, {})
+        self.assertFalse(list(temp.iterdir()))
+
+    def test_duplicate_after_rejected_partial_record_still_fails(self):
+        table = {str(DAY): {'vix30_pct': '20'}}
+        rows = [dict(trade_date=DAY, status='no_bracket'),
+                dict(trade_date=DAY, status='exact_30d', vix30_pct=21)]
+        with patch.object(ho_vix30, 'fetch_days', return_value=rows), self.assertRaisesRegex(ValueError, '重复'):
+            updater.merge_market('ho', DAY, DAY, table, {}, self.root, self.stage, self.stage)
+        self.assertEqual(table[str(DAY)], {'vix30_pct': '20'})
+
+    def test_failed_ledger_write_cannot_leak_new_reading_to_other_reports(self):
+        table = {str(DAY): {'vix30_pct': '20'}}
+        incoming = [dict(trade_date=DAY, status='exact_30d', vix30_pct=21)]
+        with patch.object(history, 'write_ledger', side_effect=OSError('full')), self.assertRaises(OSError):
+            history.stage_market(self.root, self.stage, 'ho', DAY, DAY, table, incoming, self.stage)
+        self.assertEqual(table[str(DAY)], {'vix30_pct': '20'})
+
+    def test_truncated_binary_feed_does_not_block_healthy_ho_market(self):
+        archive = self.root / 'bars.zip'
+        with ZipFile(archive, 'w') as f:
+            f.writestr('9#1.day', b'broken')
+
+        def fetch(market, first, end, rates, path):
+            if market == '159915':
+                fetch_chinext.archive_end(archive)
+            return []
+
+        rows = [dict(trade_date=DAY, status='exact_30d', vix30_pct=21)]
+        self.assertEqual(self.update(lambda *_: {DAY: 2}, fetch, rows), 1)
+        self.assertIn('159915 未发布', self.errors.getvalue())
+        self.assertEqual(updater.load_ledger(self.root / updater.ledger_name('ho'))[str(DAY)]['vix30_pct'], '21')
+
+    def test_wrongly_ordered_or_incomplete_slice_keeps_output_unchanged(self):
+        old, new, out = (self.root / name for name in ('old.csv', 'new.csv', 'out.csv'))
+        out.write_text('previous')
+        counts = {'2024-03-04': 1, '2024-03-05': 1}
+        for days in (['2024-03-05', '2024-03-04'], ['2024-03-04']):
+            new.write_text(HEADER + ''.join(f'{day},2024-04-24,2.1,P,0.12,1,0.1\n' for day in days))
+            with self.subTest(days=days), self.assertRaises(ValueError):
+                updater.merge_slice(old, new, out, counts, check_counts=True)
+            self.assertEqual(out.read_text(), 'previous')
+
+    def test_publication_only_installs_declared_products(self):
+        private = self.stage / 'qvix_vs_optbbs.html'
+        private.write_text('local only')
+        updater.publish(self.stage, {m: {} for m in updater.LISTED})
+        self.assertFalse((self.root / private.name).exists())
+        self.assertTrue(all((self.root / name).is_file() for name in updater.REPORTS))
+
+
+class OfflineBundleTests(unittest.TestCase):
+    def test_extracted_download_rebuilds_every_published_file_and_itself(self):
+        # The tracked outputs are the fixtures. Run from a different cwd, with no
+        # PYTHONPATH/user packages to mask any source missing from the archive.
+        with TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            extracted = stage / 'download'
+            updater.build_bundle(stage)
+            with ZipFile(stage / updater.BUNDLE) as bundle:
+                self.assertIn('vix_chart.js', bundle.namelist())
+                self.assertNotIn('qvix_vs_optbbs.html', bundle.namelist())
+                self.assertFalse(any('__pycache__' in name for name in bundle.namelist()))
+                bundle.extractall(extracted)
+            for script in ('update_vix30', 'etf_vix30', 'ho_vix30', 'qvix_compare', 'qvix_snapshots',
+                           'fetch_chinext', 'fetch_sse_etf'):
+                with self.subTest(script=script):
+                    help_text = subprocess.run([sys.executable, '-ES', str(extracted / f'{script}.py'), '--help'],
+                                               cwd=stage, capture_output=True, text=True, check=False)
+                    self.assertEqual(help_text.returncode, 0, help_text.stderr)
+                    self.assertIn(f'{script}.py', help_text.stdout)
+            run = subprocess.run([sys.executable, '-ES', str(extracted / 'update_vix30.py'), '--from-chains'],
+                                 cwd=stage, capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            for name in (*updater.REPORTS, *(updater.ledger_name(m) for m in updater.LISTED)):
+                with self.subTest(name=name):
+                    self.assertTrue((updater.ROOT / name).read_bytes() == (extracted / name).read_bytes(), name)
+            self.assertTrue((stage / updater.BUNDLE).read_bytes() == (extracted / updater.BUNDLE).read_bytes())

@@ -2,6 +2,8 @@
 
 目标是期权论坛的 [50ETF QVIX](https://1.optbbs.com/s/vix.shtml?50ETF)、[创业板 QVIX](https://1.optbbs.com/s/vix.shtml?CYB)、[科创板 QVIX](https://1.optbbs.com/s/vix.shtml?KCB)。打开 **`three_markets_vix30.html`** 查看三图：按上证50ETF、科创50ETF、创业板 ETF 排列，每图把旧版（橙）与新版（蓝）画在同一组交易日和纵轴上。顶部可切换近 1／3／5 年或全部，纵轴随可见区间重算。`three_markets_vix30.csv` 中，`*_legacy_vix30_pct` 为旧版结算价固定 30 天类 VIX，`*_qvix_estimate_pct` 为新版期权收盘价 QVIX 估算。两者均为年化百分数，不是论坛发布值。例：`20` 表示 20%，误差 `+1` 是高出 1 个波动率点。HO 保持独立。
 
+首次运行可直接看[复算与核验](#复算与核验)。修改代码前可先看[维护指南](#维护指南)，其中列出了各层入口和离线回归命令。
+
 ## 算法证据与实现
 
 论坛页面明确称“采用上交所方差互换算法”。其[画图脚本](https://1.optbbs.com/s/js/vix50.js)按品种读取分时文件和日 K 文件，并不是波指的计算源码。[论坛行情页](https://1.optbbs.com/d/quote.shtml)还提过修改解析解以减少跳空。页面显示“SVI拟合”，但未给出拟合对象、参数、翼部补档、采样时刻及历史版本；[财通证券的公开讨论](https://www.optbbs.com/thread-142887-1-1.html)介绍了波动率微笑，也不是论坛实现说明。**下面是有公开依据的复算假设，不是经论坛确认的配方。**
@@ -78,11 +80,41 @@ python3 update_vix30.py --start 2000-01-01   # 从可用的最早一日回填至
 
 ### GitHub Actions / Pages
 
-`Update data` 每天 00:05 UTC（北京时间 08:05）运行 `python3 update_vix30.py`，也可在 Actions 手动运行。仅将有变动的历史数据和报表提交到默认分支，不提交本地 ZIP。若部分数据源失败，已成功合并的市场仍会提交并发布，更新任务会标记为失败。定时任务可能延迟；漏跑日期可用上面的起止日期补算。
+仓库里的更新工作流文件是 `.github/workflows/update-data.yml.disabled`，当前未作为 GitHub Actions 工作流启用。文件中定义的 `Update data` 计划在每天 00:05 UTC（北京时间 08:05）运行 `python3 update_vix30.py`，也支持手动触发。启用后只提交有变动的历史数据和报表，不提交本地 ZIP。若部分数据源失败，已成功合并的市场仍会提交并发布，更新任务会标记为失败。漏跑日期可用上面的起止日期补算。
 
 首次在仓库的 **Settings → Pages → Build and deployment** 中将 **Source** 设为 **GitHub Actions**，然后在默认分支手动运行 **Deploy GitHub Pages**。此后，定时更新提交数据时会直接调用发布流程；`master` 上的报表变动也会触发发布。若分支保护禁止 Actions 直接推送，更新任务将无法保存历史。
 
 Pages 根路径展示三只 ETF 的新旧对照三图，不含论坛原始行情；`ho_vix30.html` 是独立 HO 图表，`three_markets_vix30.csv` 是 ETF 新旧估计值的对照数据。
+
+## 维护指南
+
+根目录的脚本保留原来的命令行参数和 Python 导入路径。例如，`from qvix import estimate` 仍然可用。脚本负责解析参数、选择数据源和安排执行顺序。包内模块不依赖根目录脚本，运行时只需要 Python 标准库。下表的包内路径相对于 `vix30/`。
+
+| 要改的内容 | 从这里开始 |
+|---|---|
+| 市场、上市日、日表列名、文件名 | `markets.py`。命令行、对照 CSV、图表各有固定顺序 |
+| 通达信二进制格式、收盘价缺失和刷新条件 | `sources/tdx.py`，沪深共用 |
+| 上交所披露、除息截断、标准合约完整性 | `sources/sse.py` 选取和验证快照，`sources/sse_chain.py` 对照合约生命周期和每日挂牌清单 |
+| 深交所挂牌和调整、中金所结算、利率 | `sources/szse.py`、`sources/cffex.py`、`sources/shibor.py` |
+| 单期限方差、固定 30 天插值 | `calculations/variance.py`。该层只接受价格、期限和利率 |
+| ETF 收盘估计、旧版结算指标和 HO | `calculations/etf.py`、`calculations/ho.py`。同步盘口取价与采样 OHLC 在 `snapshots.py` |
+| 期权链解析、交易日合并和历史保护 | `chains.py` 组装当日数据，`history.py` 接受或拒绝整日更新，`files.py` 读写 CSV 和压缩文件 |
+| 公开报表、图表和离线 ZIP | `reports/ledgers.py`、`reports/charts.py`、`reports/chart.css.in`、根目录 `vix_chart.js` 和 `publication.py` |
+| 论坛资料解析、误差统计和本地图 | `references.py`、`reports/comparison.py`，只由 `qvix_compare.py` 使用 |
+
+排查某天的 ETF 读数时，先查该市场日表的 `status`、利率和期限，再看同日期权链里相应的 `close` 或 `settle`。创业板还要查看挂牌覆盖表。`status` 和期限诊断对应新版 QVIX，旧版读数独立计算。HO 的最近期限读数也只作诊断。
+
+**离线重建**从每只 ETF 自己的日表读取 `trade_date` 和 `shibor_1m_pct`。即使某日没有合约，这两列也能保留当天的诊断行。仓库内的期权链按交易日升序存放，重建时逐日读取。外部 `--chain` 输入仍支持日期交错。HO 日表作为独立输入，离线重建不会重新下载中金所数据。
+
+**增量更新**按市场分别暂存。每个交易日只能出现一次。已有指标或整条链会丢失时保留该日原记录。只有通过检查的交易日才会整日替换，日表中的合约数必须与写入的链一致。单个市场失败时，其他成功的市场仍可发布，命令以非零状态退出。
+
+在仓库根目录执行以下命令即可离线检查改动。测试使用临时目录，不修改工作区行情。
+
+```sh
+python3 -m unittest discover -v
+```
+
+测试包含交易所文件样本、缺失数据与换月边界、增量更新失败隔离，以及从 ZIP 解压到新目录后运行 `--from-chains` 的全量回归。后者会逐字节比对仓库里的日表、公开 CSV、两张 HTML 及重复生成的 ZIP。修改图表时，请通过 `python3 update_vix30.py --from-chains` 重新生成产物，核对差异后再运行测试。新增包内 Python 模块会随 ZIP 打包，新增静态资源需要列入 `publication.py` 的 `ENTRIES`。
 
 ## 能回到哪一天
 

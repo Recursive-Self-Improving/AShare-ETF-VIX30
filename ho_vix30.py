@@ -14,262 +14,60 @@ near_atm_iv30_pct：各期限取购沽价差绝对值最小的行权价，用其
 """
 import argparse
 import csv
-import io
-import json
-import logging
-import math
-import re
 from calendar import monthrange
 from collections import Counter
-from contextlib import nullcontext
-from datetime import date, datetime, timedelta, timezone
-from itertools import groupby
+from datetime import date, datetime
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
-from zipfile import BadZipFile, ZipFile
 
-from qvix import parity_forward, strip_variance
+from vix30.calculations import ho
+from vix30.calculations.ho import atm_total_variance, term
+from vix30.calculations.variance import annual_pct, fixed_bracket, parity_forward, strip_variance
+from vix30.files import write_csv
+from vix30.markets import HO_FIELDS as FIELDS
+from vix30.markets import HO_LISTED as LISTED
+from vix30.sources import cffex, shibor
+from vix30.sources.cffex import BEIJING, CFFEX, HO, LOG, chains, get
+from vix30.sources.cffex import first_weekday as _first_ho_weekday
+from vix30.sources.shibor import RATES
 
-CFFEX = 'http://www.cffex.com.cn/sj'
-RATES = 'https://datacenter-web.eastmoney.com/api/data/v1/get'
-HO = re.compile(r'HO(\d{4})-([CP])-(\d+(?:\.\d+)?)')
-LISTED = date(2022, 12, 19)
-BEIJING = timezone(timedelta(hours=8))
-LOG = logging.getLogger(__name__)
-FIELDS = ('trade_date', 'vix30_pct', 'near_atm_iv30_pct', 'status',
-          'nearest_term_vix_pct', 'nearest_term_atm_iv_pct', 'nearest_dte', 'short_expiry', 'long_expiry',
-          'short_strikes', 'long_strikes', 'shibor_1m_pct')
-
-
-def get(url):
-    with urlopen(Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=30) as response:
-        # CFFEX redirects unpublished files to a branded error page with HTTP 200.
-        if url.startswith(CFFEX + '/') and response.geturl().endswith('/error_page/error_404.html'):
-            raise HTTPError(url, 404, 'CFFEX 文件未发布', None, None)
-        return response.read()
+__all__ = [
+    'BEIJING', 'CFFEX', 'FIELDS', 'HO', 'LISTED', 'LOG', 'RATES', 'annual_pct', 'atm_total_variance', 'bracket',
+    'chains', 'contract_expiries', 'daily', 'fetch_days', 'get', 'main', 'monthly_zip', 'parity_forward',
+    'rates_by_day', 'strip_variance', 'term',
+]
 
 
 def rates_by_day(start, end):
-    """Fetch observed 1M Shibor percentages; transport and schema errors propagate."""
-    if start > end:
-        return {}
-    query = {'reportName': 'RPT_IMP_INTRESTRATEN', 'columns': 'REPORT_DATE,IR_RATE',
-             'filter': '(MARKET_CODE="001")(CURRENCY_CODE="CNY")(INDICATOR_ID="201")'
-                       f"(REPORT_DATE>='{start}')(REPORT_DATE<='{end}')",
-             'sortColumns': 'REPORT_DATE', 'sortTypes': '-1', 'pageSize': 500,
-             'source': 'WEB', 'client': 'WEB'}
-    page = 1
-    rates = {}
-    while True:
-        payload = json.loads(get(RATES + '?' + urlencode(dict(query, pageNumber=page))))
-        if not isinstance(payload, dict):
-            raise ValueError('Shibor 响应不是 JSON 对象')
-        result = payload.get('result')
-        if (page == 1 and result is None and payload.get('success') is False
-                and payload.get('code') == 9201 and payload.get('message') == '返回数据为空'):
-            return rates
-        if payload.get('success') is not True or payload.get('code') != 0 or not isinstance(result, dict):
-            raise ValueError(f'Shibor 数据不可用: {payload.get("code")} {payload.get("message")}')
-        pages, rows = result.get('pages'), result.get('data')
-        if type(pages) is not int or not isinstance(rows, list):
-            raise ValueError(f'Shibor 第 {page} 页缺少有效分页数据')
-        if page == 1 and pages == 0 and not rows:
-            return rates
-        if pages < page or not rows:
-            raise ValueError(f'Shibor 第 {page} 页意外为空或超出页数 {pages}')
-        for row in rows:
-            try:
-                observation = date.fromisoformat(row['REPORT_DATE'][:10])
-                rate = float(row['IR_RATE']) if row['IR_RATE'] is not None else None
-                if not start <= observation <= end or (rate is not None and not math.isfinite(rate)):
-                    raise ValueError
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f'Shibor 第 {page} 页含无效观测: {row!r}') from exc
-            if rate is not None:
-                rates[observation] = rate
-        if page >= pages:
-            return rates
-        page += 1
+    return shibor.rates_by_day(start, end, get)
 
 
 def monthly_zip(ym, cache, current_ym):
-    path = cache / f'{ym}.zip'
-    if path.exists():
-        return ZipFile(path)
-    url = f'{CFFEX}/historysj/{ym}/zip/{ym}.zip'
-    raw = get(url)
-    try:
-        archive = ZipFile(io.BytesIO(raw))
-    except BadZipFile as exc:
-        raise ValueError(f'未取到月度 ZIP（可能尚未发布）: {url}') from exc
-    if ym < current_ym:  # 本月文件还在追加；下次运行须重新取。
-        path.write_bytes(raw)
-    return archive
+    return cffex.monthly_zip(ym, cache, current_ym, get)
 
 
 def contract_expiries(day, cache):
-    stamp = day.strftime('%Y%m%d')
-    path = cache / f'params_{stamp}.csv'
-    url = f'{CFFEX}/jycs/{stamp[:6]}/{stamp[6:]}/{stamp}_1.csv'
-    raw = path.read_bytes() if path.exists() else get(url)
-    rows = csv.reader(io.StringIO(raw.decode('gb18030')))
-    header = next((r for r in rows if '合约代码' in r and '最后交易日' in r), None)
-    if header is None:
-        raise ValueError(f'缺少交易参数表头: {url}')
-    symbol, expiry = header.index('合约代码'), header.index('最后交易日')
-    dates = {}
-    for r in rows:
-        if len(r) > symbol and (m := HO.fullmatch(r[symbol].strip())):
-            if len(r) <= expiry:
-                raise ValueError(f'HO 交易参数缺少最后交易日: {url}')
-            month = m[1]
-            if month not in dates:
-                dates[month] = datetime.strptime(r[expiry].strip(), '%Y%m%d').date()
-    if not dates:
-        raise ValueError(f'无 HO 到期日: {url}')
-    if not path.exists():
-        path.write_bytes(raw)
-    return dates
-
-
-def chains(stream):
-    rows = csv.reader(stream)
-    header = [s.strip() for s in next(rows, [])]
-    symbol, settle = header.index('合约代码'), header.index('今结算')
-    books = {}
-    for r in rows:
-        if len(r) <= symbol or not (m := HO.fullmatch(r[symbol].strip())):
-            continue
-        if len(r) <= settle:
-            raise ValueError(f'{r[symbol]} 缺少今结算字段')
-        pair = books.setdefault(m[1], {}).setdefault(float(m[3]), {})
-        value = r[settle].strip()
-        if value not in ('', '-', '--'):
-            price = float(value)
-            if price > 0 and math.isfinite(price):
-                pair[m[2]] = price
-    return books
-
-
-def bracket(day, books, expiries, cache):
-    target = day + timedelta(days=30)
-    lower = None
-    for month in sorted(books):
-        if month not in expiries:
-            expiries.update(contract_expiries(day, cache))
-        if month not in expiries:
-            raise ValueError(f'交易参数缺少 HO{month} 最后交易日')
-        expiry = expiries[month]  # 交易所最后交易日，含节假日顺延，不从合约代码猜日期。
-        if expiry <= day:
-            continue
-        if expiry <= target:
-            lower = (expiry, month)
-        if expiry >= target:
-            return lower, (expiry, month)
-    return lower, None
-
-
-def atm_total_variance(fwd, strike, undiscounted_otm):
-    # Invert in total standard deviation, so the result is sigma^2 * T.
-    call = strike >= fwd
-    if not 0 < undiscounted_otm < (fwd if call else strike):
-        return None
-    log_fk = math.log(fwd / strike)
-    lo, hi = 0.0, 16.0
-    for _ in range(56):
-        s = (lo + hi) / 2
-        d1 = log_fk / s + s / 2
-        d2 = d1 - s
-        if call:
-            price = (fwd * math.erfc(-d1 / math.sqrt(2)) - strike * math.erfc(-d2 / math.sqrt(2))) / 2
-        else:
-            price = (strike * math.erfc(d2 / math.sqrt(2)) - fwd * math.erfc(d1 / math.sqrt(2))) / 2
-        if price < undiscounted_otm:
-            lo = s
-        else:
-            hi = s
-    return ((lo + hi) / 2) ** 2
-
-
-def term(book, days, rate_pct):
-    """Return strip and near-ATM total variances independently, plus the number of strip strikes."""
-    strikes = sorted(book)
-    growth = 1 + rate_pct * days / 36000
-    star, fwd = parity_forward(book, strikes, growth)
-    if fwd is None:
-        return None, None, 0
-    otm = book[star]['C' if star >= fwd else 'P']
-    atm = atm_total_variance(fwd, star, growth * otm)
-    total, count = strip_variance(book, strikes, fwd, growth, strict_floor=False)
-    return total, atm, count
-
-
-def annual_pct(total, days):
-    return round(100 * math.sqrt(365 * total / days), 5)
-
-
-def daily(day, books, expiries, cache, rate):
-    row = {'trade_date': day, 'shibor_1m_pct': rate}
-    if not books or rate is None:
-        return dict(row, status='no_ho' if not books else 'missing_rate')
-    lower, upper = bracket(day, books, expiries, cache)
-    values = {}
-    for side, node in [('short', lower), ('long', upper)]:
-        if node is None:
-            continue
-        expiry, month = node
-        days = (expiry - day).days
-        if days not in values:
-            values[days] = term(books[month], days, rate)
-        row[side + '_expiry'] = expiry
-        row[side + '_strikes'] = values[days][2]
-    if values:
-        days = min(values, key=lambda d: (abs(d - 30), d))
-        row['nearest_dte'] = days
-        for i, name in enumerate(('nearest_term_vix_pct', 'nearest_term_atm_iv_pct')):
-            if values[days][i] is not None:
-                row[name] = annual_pct(values[days][i], days)
-    if lower is None or upper is None:
-        return dict(row, status='no_bracket')
-    d1, d2 = min(values), max(values)
-    w = (d2 - 30) / (d2 - d1) if d1 != d2 else 1.0
-    for i, name in enumerate(('vix30_pct', 'near_atm_iv30_pct')):
-        a, b = values[d1][i], values[d2][i]
-        if a is not None and b is not None:
-            row[name] = annual_pct(w * a + (1 - w) * b, 30)
-    if 'vix30_pct' not in row:
-        return dict(row, status='insufficient_chain')
-    return dict(row, status='exact_30d' if d1 == d2 else 'interpolated')
+    return cffex.contract_expiries(day, cache, get)
 
 
 def _day_chains(day, cache, archive, today):
-    stamp = f'{day:%Y%m%d}'
-    if archive is not None:
-        try:
-            with archive.open(f'{stamp}_1.csv') as raw, io.TextIOWrapper(raw, encoding='gb18030', newline='') as text:
-                return chains(text)
-        except KeyError:
-            pass  # 月末 ZIP 可能缺最后一个交易日。
-        except (OSError, ValueError, BadZipFile, csv.Error) as exc:
-            LOG.warning('CFFEX 月度结算 %s 无法读取，改查日结算: %s', day, exc)
-    path = cache / f'settlement_{stamp}.csv'
-    cached = path.exists()
-    url = f'{CFFEX}/hqsj/rtj/{stamp[:6]}/{stamp[6:]}/{stamp}_1.csv'
-    raw = path.read_bytes() if cached else get(url)
-    with io.TextIOWrapper(io.BytesIO(raw), encoding='gb18030', newline='') as text:
-        books = chains(text)
-    if not cached and day < today:
-        path.write_bytes(raw)
-    return books
+    return cffex.day_chains(day, cache, archive, today, get)
 
 
-def _first_ho_weekday(start):
-    start = max(start, LISTED)
-    if start.weekday() >= 5:
-        start += timedelta(days=7 - start.weekday())
-    return start
+def bracket(day, books, expiries, cache):
+    def maturities():
+        for month in sorted(books):
+            if month not in expiries:
+                expiries.update(contract_expiries(day, cache))
+            if month not in expiries:
+                raise ValueError(f'交易参数缺少 HO{month} 最后交易日')
+            yield expiries[month], month
+
+    return fixed_bracket(day, maturities())
+
+
+def daily(day, books, expiries, cache, rate):
+    lower, upper = bracket(day, books, expiries, cache) if books and rate is not None else (None, None)
+    return ho.daily(day, books, lower, upper, rate)
 
 
 def fetch_days(start, end, rates, cache):
@@ -280,46 +78,15 @@ def fetch_days(start, end, rates, cache):
     replaced with close prices, guessed expiries, or placeholder rows.
     """
     today = datetime.now(BEIJING).date()
-    start, end = _first_ho_weekday(start), min(end, today)
-    if end < start:
-        return
-    cache.mkdir(parents=True, exist_ok=True)
-    expiries = {}
-    current_ym = today.strftime('%Y%m')
-    days = (start + timedelta(days=offset) for offset in range((end - start).days + 1))
-    for ym, month_days in groupby((day for day in days if day.weekday() < 5), key=lambda day: day.strftime('%Y%m')):
-        LOG.info('HO %s：读取交易所结算及到期参数', ym)
-        archive = None
-        if ym < current_ym or (cache / f'{ym}.zip').exists():
-            try:
-                archive = monthly_zip(ym, cache, current_ym)
-            except (OSError, ValueError, BadZipFile) as exc:
-                LOG.warning('CFFEX 月度结算 %s 无法读取，改查日结算: %s', ym, exc)
-        with archive if archive is not None else nullcontext():
-            members = set(archive.namelist()) if archive is not None else set()
-            for day in month_days:
-                rate = rates.get(day)
-                if rate is None and f'{day:%Y%m%d}_1.csv' not in members and not (cache / f'settlement_{day:%Y%m%d}.csv').is_file():
-                    # Neither an observed rate nor a known settlement: no computable day to recover online.
-                    continue
-                try:
-                    books = _day_chains(day, cache, archive, today)
-                except HTTPError as exc:
-                    if exc.code == 404 and rate is None:
-                        # No publication and no Shibor observation do not establish a session.
-                        LOG.info('CFFEX 日结算 %s 未发布，交易日未确认', day)
-                    else:
-                        LOG.warning('CFFEX 日结算 %s 不可用: %s', day, exc)
-                    continue
-                except (OSError, ValueError, csv.Error) as exc:
-                    LOG.warning('CFFEX 日结算 %s 不可用: %s', day, exc)
-                    continue
-                try:
-                    row = daily(day, books, expiries, cache, rate)
-                except (OSError, ValueError, csv.Error) as exc:
-                    LOG.warning('CFFEX 到期日参数 %s 不可用: %s', day, exc)
-                    continue
-                yield row
+    expiries: dict[str, date] = {}
+    sessions = cffex.settlements(start, end, rates, cache, today, load_month=monthly_zip, load_day=_day_chains)
+    for day, books in sessions:
+        try:
+            row = daily(day, books, expiries, cache, rates.get(day))
+        except (OSError, ValueError, csv.Error) as exc:
+            LOG.warning('CFFEX 到期日参数 %s 不可用: %s', day, exc)
+            continue
+        yield row
 
 
 def main():
@@ -340,10 +107,7 @@ def main():
     results = list(fetch_days(start, end, rates, args.cache))
     if not results:
         parser.exit(1, '区间内没有已发布的交易日数据。\n')
-    with args.out.open('w', newline='', encoding='utf-8-sig') as f:
-        out = csv.DictWriter(f, fieldnames=FIELDS)
-        out.writeheader()
-        out.writerows(results)
+    write_csv(args.out, FIELDS, results)
     print(f"{args.out}: {results[0]['trade_date']} .. {results[-1]['trade_date']} | "
           f"{len(results)} 日 | {dict(Counter(r['status'] for r in results))}")
 
