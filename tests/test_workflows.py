@@ -153,6 +153,25 @@ class PublicationTests(unittest.TestCase):
                 updater.merge_slice(old, new, out, counts, check_counts=True)
             self.assertEqual(out.read_text(), 'previous')
 
+    def test_offline_rebuild_regroups_late_contracts_before_publishing(self):
+        days = ('2024-03-04', '2024-03-05')
+        rates = 'trade_date,shibor_1m_pct\n2024-03-04,1.5\n2024-03-05,1.6\n2024-03-06,1.7\n'
+        for market in etf_vix30.LISTING_DATES:
+            (self.root / updater.ledger_name(market)).write_text(rates)
+            with gzip.open(self.root / f'{market}_chain.csv.gz', 'wt') as stream:
+                stream.write(HEADER)
+                for strike, cp, price in [(90, 'P', 1), (100, 'C', 4), (100, 'P', 3), (110, 'C', 1)]:
+                    for day in days:
+                        stream.write(f'{day},2024-04-03,{strike},{cp},{price + 1},{strike}{cp},{price}\n')
+
+        updater.rebuild_from_chains(self.stage)
+        ledger = updater.load_ledger(self.root / updater.ledger_name('159915'))
+        self.assertEqual(list(ledger), [*days, '2024-03-06'])
+        self.assertEqual([row['standard_contracts'] for row in ledger.values()], ['4', '4', '0'])
+        self.assertEqual(ledger[days[0]]['status'], 'exact_30d')
+        self.assertTrue(ledger[days[0]]['legacy_vix30_pct'])
+        self.assertEqual(ledger['2024-03-06']['status'], 'missing_chain')
+
     def test_publication_only_installs_declared_products(self):
         private = self.stage / 'qvix_vs_optbbs.html'
         private.write_text('local only')

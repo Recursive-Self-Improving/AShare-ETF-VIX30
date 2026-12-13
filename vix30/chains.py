@@ -18,6 +18,10 @@ from .markets import COVERAGE_MARKETS, coverage_path
 Strips = dict[date, dict[float, dict[str, float | None]]]
 
 
+class UnsortedChainError(ValueError):
+    """A session already emitted by the streaming reader may be incomplete."""
+
+
 @dataclass
 class Session:
     """A missing close still occupies its contract slot and counts toward the chain size."""
@@ -62,7 +66,7 @@ def _sessions(path: Path, start: date, end: date, *, ordered: bool,
             if day != previous:
                 if ordered and previous is not None:
                     if day < previous:
-                        raise ValueError(f'{path}: 行情未按交易日排序 {day}')
+                        raise UnsortedChainError(f'{path}: 行情未按交易日排序 {day}')
                     yield previous, pending.pop(previous)
                 session = pending.setdefault(day, Session())
                 previous = day

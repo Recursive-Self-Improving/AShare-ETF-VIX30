@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
-from .chains import daily_rows
+from .chains import UnsortedChainError, daily_rows
 from .files import load_ledger, merge_slice, sessions, text_record, write_ledger
 from .markets import (
     DAILY_FIELDS,
@@ -23,15 +23,27 @@ Ledger = dict[str, Record]
 Tables = dict[str, Ledger]
 
 
+def _rebuild_etf(root: Path, market: str, first: date) -> Ledger:
+    rates = sessions(root / ledger_name(market), first, None)
+    chain = root / chain_name(market)
+
+    def collect(*, ordered: bool) -> Ledger:
+        rows = daily_rows(market, chain, first, date.max, rates, rates.keys(), ordered=ordered)
+        return {str(row['trade_date']): text_record(DAILY_FIELDS, row) for row in rows}
+
+    try:
+        return collect(ordered=True)
+    except UnsortedChainError:
+        # Late contracts can change earlier readings. Regroup the whole market before writing.
+        return collect(ordered=False)
+
+
 def rebuild_ledgers(root: Path, stage: Path) -> Tables:
     """Offline rebuild. The two inputs from each ETF ledger are its calendar and same-day rates."""
     tables = {'ho': load_ledger(root / ledger_name('ho'))}
     for market, first in LISTING_DATES.items():
-        name = ledger_name(market)
-        rates = sessions(root / name, first, None)
-        rows = daily_rows(market, root / chain_name(market), first, date.max, rates, rates.keys(), ordered=True)
-        table = {str(row['trade_date']): text_record(DAILY_FIELDS, row) for row in rows}
-        write_ledger(stage / name, DAILY_FIELDS, table)
+        table = _rebuild_etf(root, market, first)
+        write_ledger(stage / ledger_name(market), DAILY_FIELDS, table)
         tables[market] = table
     return tables
 
