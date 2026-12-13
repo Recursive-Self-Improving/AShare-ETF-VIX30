@@ -2,6 +2,7 @@
 import csv
 import gzip
 import io
+import json
 import subprocess
 import sys
 import unittest
@@ -14,6 +15,7 @@ from zipfile import ZipFile
 
 import etf_vix30
 import fetch_chinext
+import fetch_sse_etf
 import ho_vix30
 import update_vix30 as updater
 from vix30 import history
@@ -119,6 +121,26 @@ class PublicationTests(unittest.TestCase):
         rows = [dict(trade_date=DAY, status='exact_30d', vix30_pct=21)]
         self.assertEqual(self.update(lambda *_: {DAY: 2}, fetch, rows), 1)
         self.assertIn('159915 未发布', self.errors.getvalue())
+        self.assertEqual(updater.load_ledger(self.root / updater.ledger_name('ho'))[str(DAY)]['vix30_pct'], '21')
+
+    def test_null_sse_expiry_skips_the_maturity_and_publishes_healthy_ho(self):
+        with ZipFile(self.root / 'shqqday.zip', 'w') as archive:
+            archive.writestr('8#10000001.day', fetch_sse_etf.RECORD.pack(20240304, 0, 0, 0, .1, 0, 0, .2))
+        rows = [dict(SECURITY_ID='10000001', CONTRACT_ID='588000C2403M02500', TRADE_DATE=str(DAY),
+                     EXPIRE_DATE=None, CONTRACT_UNIT='10000', CHANGEFLAG='否')]
+        response = json.dumps({'result': rows}).encode(), rows
+        fetch_days = etf_vix30.fetch_days
+
+        def fetch(market, *args):
+            return fetch_days(market, *args) if market == '588000' else []
+
+        ho = [dict(trade_date=DAY, status='exact_30d', vix30_pct=21)]
+        with (patch.object(fetch_sse_etf, 'CACHE', self.root),
+              patch.object(fetch_sse_etf, 'sse', return_value=response)):
+            self.assertEqual(self.update(lambda *_: {DAY: 2}, fetch, ho), 0)
+        self.assertIn('Skipping unavailable SSE maturities', self.errors.getvalue())
+        self.assertFalse((self.root / 'preinfo.json').exists())
+        self.assertFalse((self.root / updater.ledger_name('588000')).exists())
         self.assertEqual(updater.load_ledger(self.root / updater.ledger_name('ho'))[str(DAY)]['vix30_pct'], '21')
 
     def test_wrongly_ordered_or_incomplete_slice_keeps_output_unchanged(self):

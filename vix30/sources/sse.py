@@ -26,8 +26,12 @@ ACTIONS_URL = 'https://fundf10.eastmoney.com/fhsp_510050.html'
 SYMBOL = re.compile(r'(510050|588000)([CP])([0-9]{4})([A-Z])([0-9]{5})')
 
 
-def as_date(yyyymmdd):
-    return from_stamp(int(yyyymmdd))
+def as_date(yyyymmdd: int | str) -> date:
+    """Validate the exchange format before converting a JSON value to a date."""
+    digits = str(yyyymmdd)
+    if not re.fullmatch(r'[0-9]{8}', digits):
+        raise ValueError(f'Expected an eight-digit SSE date, got {yyyymmdd!r}')
+    return from_stamp(int(digits))
 
 
 def nominal_expiry(month):

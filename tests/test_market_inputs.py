@@ -120,6 +120,13 @@ class FeedTests(unittest.TestCase):
             self.assertEqual(etf_vix30.listed_strips(fetch_chinext.coverage_path(chain)),
                              {DAY: {expiry: 2}, days[1]: {expiry: 1}})
 
+    def test_sse_date_requires_eight_digits_and_a_valid_calendar_day(self):
+        for value in (20240229, '20240229'):
+            self.assertEqual(fetch_sse_etf.as_date(value), date(2024, 2, 29))
+        for value in (None, 20240327.5, 20240327.0, '2020327', ' 20240327', '2024_0327', '20240230'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                fetch_sse_etf.as_date(value)
+
     def test_sse_rejects_mixed_standard_and_adjusted_without_verified_cutoff(self):
         metadata = {DAY: {'1': ('C', '2404', 'M', '02500')},
                     DAY + timedelta(days=1): {'1': ('C', '2404', 'A', '02500')}}
