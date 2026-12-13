@@ -18,7 +18,7 @@ import fetch_chinext
 import fetch_sse_etf
 import ho_vix30
 import update_vix30 as updater
-from vix30 import history
+from vix30 import history, publication
 
 DAY = date(2024, 3, 4)
 HEADER = 'trade_date,expiry,strike,cp,settle,contract_code,close\n'
@@ -181,18 +181,35 @@ class PublicationTests(unittest.TestCase):
 
 
 class OfflineBundleTests(unittest.TestCase):
+    def test_bundle_rejects_a_link_in_place_of_a_declared_source(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            private = root / 'private.txt'
+            private.write_text('private')
+            (root / 'vix30').mkdir()
+            (root / 'vix30/chains.py').symlink_to(private)
+            with self.assertRaisesRegex(ValueError, 'vix30/chains.py'):
+                publication.build_bundle(root, root, ('vix30/chains.py',))
+
     def test_extracted_download_rebuilds_every_published_file_and_itself(self):
         # The tracked outputs are the fixtures. Run from a different cwd, with no
         # PYTHONPATH/user packages to mask any source missing from the archive.
         with TemporaryDirectory() as tmp:
             stage = Path(tmp)
             extracted = stage / 'download'
+            (stage / 'qvix.py').write_text('# unrelated staged file')
             updater.build_bundle(stage)
             with ZipFile(stage / updater.BUNDLE) as bundle:
+                self.assertEqual(bundle.read('qvix.py'), (updater.ROOT / 'qvix.py').read_bytes())
                 self.assertIn('vix_chart.js', bundle.namelist())
                 self.assertNotIn('qvix_vs_optbbs.html', bundle.namelist())
                 self.assertFalse(any('__pycache__' in name for name in bundle.namelist()))
                 bundle.extractall(extracted)
+            # A local experiment and a link to a file outside the package must not enter the next ZIP.
+            (extracted / 'vix30/local_notes.py').write_text('# private')
+            private = stage / 'private.py'
+            private.write_text('# outside the download')
+            (extracted / 'vix30/sources/extra.py').symlink_to(private)
             for script in ('update_vix30', 'etf_vix30', 'ho_vix30', 'qvix_compare', 'qvix_snapshots',
                            'fetch_chinext', 'fetch_sse_etf'):
                 with self.subTest(script=script):
@@ -206,4 +223,7 @@ class OfflineBundleTests(unittest.TestCase):
             for name in (*updater.REPORTS, *(updater.ledger_name(m) for m in updater.LISTED)):
                 with self.subTest(name=name):
                     self.assertTrue((updater.ROOT / name).read_bytes() == (extracted / name).read_bytes(), name)
+            with ZipFile(extracted / updater.BUNDLE) as rebuilt:
+                self.assertNotIn('vix30/local_notes.py', rebuilt.namelist())
+                self.assertNotIn('vix30/sources/extra.py', rebuilt.namelist())
             self.assertTrue((stage / updater.BUNDLE).read_bytes() == (extracted / updater.BUNDLE).read_bytes())

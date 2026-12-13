@@ -114,7 +114,9 @@ Pages 根路径展示三只 ETF 的新旧对照三图，不含论坛原始行情
 python3 -m unittest discover -v
 ```
 
-测试包含交易所文件样本、缺失数据与换月边界、增量更新失败隔离，以及从 ZIP 解压到新目录后运行 `--from-chains` 的全量回归。后者会逐字节比对仓库里的日表、公开 CSV、两张 HTML 及重复生成的 ZIP。修改图表时，请通过 `python3 update_vix30.py --from-chains` 重新生成产物，核对差异后再运行测试。新增包内 Python 模块会随 ZIP 打包，新增静态资源需要列入 `publication.py` 的 `ENTRIES`。
+测试包含交易所文件样本、缺失数据与换月边界、增量更新失败隔离，以及从 ZIP 解压到新目录后运行 `--from-chains` 的全量回归。后者会逐字节比对仓库里的日表、公开 CSV、两张 HTML 及重复生成的 ZIP。修改图表时，请通过 `python3 update_vix30.py --from-chains` 重新生成产物，核对差异后再运行测试。
+
+**离线 ZIP** 只打包 `vix30/publication.py` 的 `ENTRIES` 中列出的源码和静态资源，以及 `PRODUCTS` 中已有的行情和报表。新增或重命名运行时模块、脚本或静态资源时，同步更新 `ENTRIES`。打包时会拒绝缺失或通过符号链接引入的源码和静态资源。解压后的重建无需 Git。
 
 ## 能回到哪一天
 

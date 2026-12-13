@@ -16,11 +16,10 @@ import ho_vix30
 from vix30 import history, publication
 from vix30.files import load_ledger, merge_slice, open_slice, text_record, write_ledger
 from vix30.markets import LISTED, REPORTS, chain_name, coverage_path, ledger_name
-from vix30.publication import BUNDLE
+from vix30.publication import BUNDLE, ENTRIES as SOURCES
 from vix30.reports.ledgers import write_reports
 
 ROOT = Path(__file__).resolve().parent
-SOURCES = publication.source_files(ROOT)
 
 __all__ = [
     'BUNDLE', 'LISTED', 'REPORTS', 'ROOT', 'SOURCES', 'build_bundle', 'coverage_path', 'ledger_name',
