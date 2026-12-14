@@ -157,3 +157,15 @@ class FeedTests(unittest.TestCase):
                         header, result = list(csv.reader(f))
                     self.assertEqual(tuple(header), fetch_chinext.FIELDS)
                     self.assertEqual(result, ['2024-03-04', '2024-03-27', *row[2:]])
+
+    def test_sse_writer_rejects_wrong_width_before_replacing_history(self):
+        row = (20240304, 20240327, '2.500', 'P', '0.2000', '1', '')
+        with TemporaryDirectory() as tmp:
+            for suffix in ('gz', 'xz'):
+                out = Path(tmp) / f'chain.csv.{suffix}'
+                for bad in (row[:-1], (*row, 'extra')):
+                    with self.subTest(suffix=suffix, columns=len(bad)):
+                        out.write_bytes(b'previous')
+                        with self.assertRaises(ValueError):
+                            fetch_sse_etf.write_chain(out, iter([row, bad]))
+                        self.assertEqual(out.read_bytes(), b'previous')

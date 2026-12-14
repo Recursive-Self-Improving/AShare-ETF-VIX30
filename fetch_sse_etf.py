@@ -75,7 +75,9 @@ def fetch_chain(etf, start, end, out, write_empty=True):
     return list(map(as_date, accepted)), len(rows), zeros, len(metadata), len(listings), list(map(as_date, requested))
 
 def write_chain(path, rows):
-    write_chain_csv(path, ((as_date(day), as_date(expiry), *rest) for day, expiry, *rest in rows))
+    dated = ((as_date(day), as_date(expiry), strike, cp, settle, code, close)
+             for day, expiry, strike, cp, settle, code, close in rows)
+    write_chain_csv(path, dated)
 
 def main():
     parser = chain_parser(__doc__, LISTING_DATES)
