@@ -35,7 +35,10 @@ def _write_member(bundle, name, path):
     with bundle.open(info, 'w') as dest:
         if path.suffix == '.xz' and name.endswith('.gz'):
             with lzma.open(path, 'rb') as source, gzip_writer(dest) as out:
-                shutil.copyfileobj(source, out)
+                try:
+                    shutil.copyfileobj(source, out)
+                except (lzma.LZMAError, EOFError) as exc:
+                    raise lzma.LZMAError(f'{path.name}: {exc}') from exc
                 out.flush()  # Match the text writer's sync flush before closing gzip.
         else:
             with path.open('rb') as source:
@@ -54,8 +57,9 @@ def build_bundle(root, stage, sources):
         for name, path in files.items():
             _write_member(bundle, name, path)
 
-def install(root, stage):
-    for name in (*PRODUCTS, BUNDLE):
+def install(root, stage, *, include_bundle=True):
+    names = (*PRODUCTS, BUNDLE) if include_bundle else PRODUCTS
+    for name in names:
         path = storage_path(stage / name)
         dest = root / path.name
         if not path.is_file() or dest.is_file() and filecmp.cmp(path, dest, shallow=False):

@@ -71,7 +71,13 @@ def update(start, end, cache, stage):
             path.replace(stage / path.name)
         changed = True
     if changed:
-        publish(stage, tables)
+        try:
+            publish(stage, tables)
+        except LZMAError as exc:
+            # The bundle also reads unchanged markets. A bad archive must not veto healthy updates.
+            publication.install(ROOT, stage, include_bundle=False)
+            print(f'已发布成功合并的市场和报表。期权链解压失败，下载包未更新：{exc}', file=sys.stderr)
+            return 1
         print('已合并逐日 CSV、期权链，重建 HTML 和下载包。')
     else:
         print('无新取得的交易日；历史文件未改动。')

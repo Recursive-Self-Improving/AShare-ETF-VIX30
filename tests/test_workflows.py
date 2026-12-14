@@ -36,7 +36,8 @@ class PublicationTests(unittest.TestCase):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
         contexts.enter_context(patch.object(updater, 'ROOT', self.root))
-        contexts.enter_context(patch.object(updater, 'build_bundle'))
+        # Exercise the real bundle and installation steps without copying runtime sources.
+        contexts.enter_context(patch.object(updater, 'SOURCES', ()))
         contexts.enter_context(redirect_stdout(io.StringIO()))
         contexts.enter_context(redirect_stderr(self.errors))
 
@@ -123,6 +124,37 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.update(lambda *_: {DAY: 2}, fetch, rows), 1)
         self.assertIn('159915 未发布', self.errors.getvalue())
         self.assertEqual(updater.load_ledger(self.root / updater.ledger_name('ho'))[str(DAY)]['vix30_pct'], '21')
+
+    def test_bad_xz_keeps_previous_bundle_and_publishes_healthy_market(self):
+        chain = self.root / '510050_chain.csv.xz'
+        chain.write_bytes(b'bad xz')
+        bundle = self.root / updater.BUNDLE
+        bundle.write_bytes(b'previous')
+        (self.stage / updater.BUNDLE).write_bytes(b'stale')
+
+        def fetch(market, first, end, rates, path):
+            if market != '510050':
+                return []
+            path.write_bytes(gzip.compress((HEADER + f'{DAY},2024-04-24,2.1,P,0.12,1,0.1\n').encode()))
+            return [dict(etf=market, trade_date=DAY, standard_contracts=1, status='insufficient_chain')]
+
+        ho = [dict(trade_date=DAY, status='exact_30d', vix30_pct=21)]
+        self.assertEqual(self.update(lambda *_: {DAY: 2}, fetch, ho), 1)
+        self.assertIn('510050 未发布', self.errors.getvalue())
+        self.assertIn('下载包', self.errors.getvalue())
+        self.assertEqual(chain.read_bytes(), b'bad xz')
+        self.assertFalse((self.root / updater.ledger_name('510050')).exists())
+        self.assertEqual(bundle.read_bytes(), b'previous')
+        self.assertEqual(updater.load_ledger(self.root / updater.ledger_name('ho'))[str(DAY)]['vix30_pct'], '21')
+        self.assertTrue(all((self.root / name).is_file() for name in updater.REPORTS))
+
+    def test_truncated_xz_detected_only_during_bundling_still_fails_update(self):
+        (self.root / '588000_chain.csv.xz').write_bytes(lzma.compress(HEADER.encode())[:-4])
+        ho = [dict(trade_date=DAY, status='exact_30d', vix30_pct=21)]
+        self.assertEqual(self.update(lambda *_: {DAY: 2}, lambda *_: [], ho), 1)
+        self.assertIn('588000_chain.csv.xz', self.errors.getvalue())
+        self.assertTrue((self.root / updater.ledger_name('ho')).is_file())
+        self.assertFalse((self.root / updater.BUNDLE).exists())
 
     def test_null_sse_expiry_skips_the_maturity_and_publishes_healthy_ho(self):
         with ZipFile(self.root / 'shqqday.zip', 'w') as archive:
