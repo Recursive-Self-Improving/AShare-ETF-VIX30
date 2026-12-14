@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """从单只 ETF 的同步标准合约盘口截面复算 QVIX。默认每个时间戳一行；--ohlc 按日汇总所给样本。"""
-import argparse
-import csv
-import sys
+import argparse, csv, sys
 from pathlib import Path
 
 from vix30.calculations.etf import estimate
@@ -10,11 +8,8 @@ from vix30.files import sessions
 from vix30.markets import LISTING_DATES, ledger_name
 from vix30.snapshots import BAR_FIELDS, POINT_FIELDS, REQUIRED, price, sampled_bars, snapshot_points, sse_mark
 
-__all__ = [
-    'BAR_FIELDS', 'LISTING_DATES', 'POINT_FIELDS', 'REQUIRED', 'estimate', 'main', 'price',
-    'sampled_bars', 'sessions', 'snapshot_points', 'sse_mark',
-]
-
+__all__ = ['BAR_FIELDS', 'LISTING_DATES', 'POINT_FIELDS', 'REQUIRED', 'estimate', 'main', 'price',
+           'sampled_bars', 'sessions', 'snapshot_points', 'sse_mark']
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -33,6 +28,4 @@ def main():
     except (OSError, ValueError, csv.Error) as exc:
         parser.exit(1, f'{exc}\n')
 
-
-if __name__ == '__main__':
-    main()
+if __name__ == '__main__': main()

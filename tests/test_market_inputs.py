@@ -17,12 +17,24 @@ import fetch_chinext
 import fetch_sse_etf
 import ho_vix30
 import qvix
+from vix30.chains import daily_rows
 
 DAY = date(2024, 3, 4)
 BOOK = {90: {'P': 1}, 100: {'C': 4, 'P': 3}, 110: {'C': 1}}
 
 
 class CalendarTests(unittest.TestCase):
+    def test_out_of_range_contract_does_not_split_a_session(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'chain.csv'
+            path.write_text('trade_date,expiry,strike,cp,settle,contract_code,close\n'
+                            '2024-03-04,2024-04-03,100,C,5,1,4\n'
+                            '2024-03-05,2024-04-03,100,P,4,2,3\n'
+                            '2024-03-04,2024-04-03,100,P,4,2,3\n')
+            for ordered in (True, False):
+                row, = daily_rows('510050', path, DAY, DAY, {DAY: 1}, (), ordered=ordered)
+                self.assertEqual(row['standard_contracts'], 2)
+
     def test_exact_second_tenor_and_early_exit_states(self):
         front, second = DAY + timedelta(days=8), DAY + timedelta(days=30)
         asof = datetime.combine(DAY, qvix.CLOSE)

@@ -14,78 +14,39 @@ Exchange specs: https://www.sse.com.cn/lawandrules/sselawsrules2025/option/c/c_2
 and https://www.sse.com.cn/lawandrules/sselawsrules2025/option/c/c_20250611_10781552.shtml.
 """
 
-import argparse
-import os
 import sys
-import zipfile
 from bisect import bisect_left, bisect_right
-from datetime import date
-from pathlib import Path
-
+from zipfile import BadZipFile, ZipFile
 from vix30.files import write_chain_csv
 from vix30.markets import CHAIN_FIELDS as HEADER
 from vix30.sources import sse as disclosures
-from vix30.sources.sse import (
-    ACTIONS_URL,
-    LISTED,
-    LISTING_DATES,
-    PREINFO,
-    RISK,
-    RISK_SYMBOLS,
-    SSE_QUERY,
-    SYMBOL,
-    action_days,
-    adjustment_cutoffs,
-    as_date,
-    contract_fields,
-    nominal_expiry,
-    sse,
-)
+from vix30.sources.sse import (ACTIONS_URL, LISTED, LISTING_DATES, PREINFO, RISK, RISK_SYMBOLS, SSE_QUERY, SYMBOL,
+                               action_days, adjustment_cutoffs, as_date, contract_fields, nominal_expiry, sse)
 from vix30.sources.sse_chain import MEMBER, archive_calendar, expiry_dates, standard_contracts, verified_chain
-from vix30.sources.tdx import BAR as RECORD
-from vix30.sources.tdx import download_zip, needs_refresh
-from vix30.sources.tdx import stamp as ymd
+from vix30.sources.tdx import BAR as RECORD, CACHE_HOME, TDX_ROOT, archive_info, chain_parser, download_zip, stamp as ymd
 
-ARCHIVE = 'https://www.tdx.com.cn/products/data/data/vipdoc/shqqday.zip'
-CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'fetch_star50'
+ARCHIVE = TDX_ROOT + 'shqqday.zip'
+CACHE = CACHE_HOME / 'fetch_star50'
 
-__all__ = [
-    'ACTIONS_URL', 'ARCHIVE', 'CACHE', 'HEADER', 'LISTED', 'LISTING_DATES', 'MEMBER', 'PREINFO', 'RECORD',
-    'RISK', 'RISK_SYMBOLS', 'SSE_QUERY', 'SYMBOL', 'action_days', 'adjustment_cutoffs', 'archive_calendar',
-    'as_date', 'chain', 'contract_fields', 'download', 'expiry_day_listings', 'fetch_chain', 'future_expiries',
-    'main', 'market_cache', 'nominal_expiry', 'risk_snapshot', 'snapshots', 'sse', 'write_chain', 'ymd',
-]
+__all__ = ['ACTIONS_URL', 'ARCHIVE', 'CACHE', 'HEADER', 'LISTED', 'LISTING_DATES', 'MEMBER', 'PREINFO', 'RECORD',
+           'RISK', 'RISK_SYMBOLS', 'SSE_QUERY', 'SYMBOL', 'action_days', 'adjustment_cutoffs', 'archive_calendar',
+           'as_date', 'chain', 'contract_fields', 'download', 'expiry_day_listings', 'fetch_chain',
+           'future_expiries', 'main', 'market_cache', 'nominal_expiry', 'risk_snapshot', 'snapshots', 'sse',
+           'write_chain', 'ymd']
 
-
-def market_cache(etf):
-    return CACHE if etf == '588000' else CACHE / etf
-
-
-def risk_snapshot(etf, day):
-    return disclosures.risk_snapshot(etf, day, market_cache(etf), sse)
-
-
-def expiry_day_listings(etf, day):
-    return disclosures.expiry_day_listings(etf, day, market_cache(etf), sse)
-
-
-def future_expiries(etf, months):
-    return disclosures.future_expiries(etf, months, market_cache(etf), sse)
-
-
-def download(path):
-    download_zip(ARCHIVE, path, timeout=30)
-
+def market_cache(etf): return CACHE if etf == '588000' else CACHE / etf
+def download(path): download_zip(ARCHIVE, path, timeout=30)
+def risk_snapshot(etf, day): return disclosures.risk_snapshot(etf, day, market_cache(etf), sse)
+def expiry_day_listings(etf, day): return disclosures.expiry_day_listings(etf, day, market_cache(etf), sse)
+def future_expiries(etf, months): return disclosures.future_expiries(etf, months, market_cache(etf), sse)
 
 def snapshots(etf, calendar, single_session, start, end):
     requested = calendar[bisect_left(calendar, ymd(start)):bisect_right(calendar, ymd(end))]
-    if not requested:
-        return [], {}, {}, {}
+    if not requested: return [], {}, {}, {}
     actions = action_days(requested[0], requested[-1]) if etf == '510050' else []
     plan = disclosures.plan_snapshots(calendar, requested, single_session, actions)
     metadata, listings = disclosures.fetch_snapshots(etf, plan, risk=risk_snapshot, listings=expiry_day_listings)
     return requested, metadata, listings, adjustment_cutoffs(metadata, plan.actions)
-
 
 def chain(etf, archive, calendar, members, requested, metadata, listings, cutoffs):
     standard = standard_contracts(metadata, listings, cutoffs)
@@ -93,59 +54,42 @@ def chain(etf, archive, calendar, members, requested, metadata, listings, cutoff
     expiries = expiry_dates(calendar, months, lambda pending: future_expiries(etf, pending))
     return verified_chain(archive, members, requested, metadata, standard, cutoffs, expiries)
 
+def _calendar(path):
+    with ZipFile(path) as archive:
+        info = archive_calendar(archive)
+        return as_date(info[0][-1]), info
 
 def fetch_chain(etf, start, end, out, write_empty=True):
     start = max(start, LISTING_DATES[etf])
-    (market_cache(etf) / 'risk').mkdir(parents=True, exist_ok=True)
-    (market_cache(etf) / 'listing').mkdir(parents=True, exist_ok=True)
+    for folder in ('risk', 'listing'):
+        (market_cache(etf) / folder).mkdir(parents=True, exist_ok=True)
     path = CACHE / 'shqqday.zip'
     rows, zeros, accepted, requested, metadata, listings = [], 0, [], [], {}, {}
     if start <= end:
-        if not path.is_file():
-            download(path)
-        with zipfile.ZipFile(path) as archive:
-            calendar, members, single_session = archive_calendar(archive)
-        if needs_refresh(path, as_date(calendar[-1]), end):
-            try:
-                download(path)
-            except OSError as error:
-                print(f'Using cached TDX archive through {as_date(calendar[-1])}: {error}', file=sys.stderr)
-            else:
-                with zipfile.ZipFile(path) as archive:
-                    calendar, members, single_session = archive_calendar(archive)
-        requested, metadata, listings, cutoffs = snapshots(etf, calendar, single_session, start, end)
+        _, (calendar, members, single) = archive_info(path, end, download, _calendar)
+        requested, metadata, listings, cutoffs = snapshots(etf, calendar, single, start, end)
         if requested:
-            with zipfile.ZipFile(path) as archive:
+            with ZipFile(path) as archive:
                 rows, zeros, accepted = chain(etf, archive, calendar, members, requested, metadata, listings, cutoffs)
-    if accepted or write_empty:
-        write_chain(out, rows)
+    if accepted or write_empty: write_chain(out, rows)
     return list(map(as_date, accepted)), len(rows), zeros, len(metadata), len(listings), list(map(as_date, requested))
 
-
 def write_chain(path, rows):
-    write_chain_csv(path, ((as_date(day), as_date(expiry), strike, cp, settle, code, close)
-                           for day, expiry, strike, cp, settle, code, close in rows))
-
+    write_chain_csv(path, ((as_date(day), as_date(expiry), *rest) for day, expiry, *rest in rows))
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('etf', choices=LISTING_DATES)
-    parser.add_argument('--start', required=True, type=date.fromisoformat)
-    parser.add_argument('--end', required=True, type=date.fromisoformat)
-    parser.add_argument('--out', required=True, type=Path)
+    parser = chain_parser(__doc__, LISTING_DATES)
     args = parser.parse_args()
-    if args.start > args.end:
-        parser.error('--start must not follow --end')
-    days, count, zeros, snapshots, listings, _ = fetch_chain(args.etf, args.start, args.end, args.out, write_empty=False)
+    if args.start > args.end: parser.error('--start must not follow --end')
+    days, count, zeros, snapshots, listings, _ = fetch_chain(**vars(args), write_empty=False)
     if not days:
         parser.error('no verified option sessions in requested dates; output not written')
     print(f'{args.out}: {count} rows, {len(days)} sessions ({days[0]}..{days[-1]}), '
           f'{zeros} zero settlements omitted; {snapshots} SSE risk snapshots and '
           f'{listings} listing releases checked', file=sys.stderr)
 
-
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, KeyError, BadZipFile) as exc:
         sys.exit(f'fetch_sse_etf: {exc}')

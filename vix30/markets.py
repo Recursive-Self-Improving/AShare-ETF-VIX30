@@ -1,23 +1,10 @@
 """Market identities, listing dates and stable external file contracts."""
 from __future__ import annotations
-
-from dataclasses import dataclass
+from collections import namedtuple
 from datetime import date
 from pathlib import Path
-from typing import Literal
 
-
-@dataclass(frozen=True)
-class ETF:
-    name: str
-    listed: date
-    exchange: Literal['SSE', 'SZSE']
-    risk_symbol: str | None = None
-    # Keep diagnostics when the archive has a session but its SSE strip fails verification.
-    include_unverified: bool = False
-    coverage: bool = False
-
-
+ETF = namedtuple('ETF', 'name listed exchange risk_symbol include_unverified coverage', defaults=(None, False, False))
 # Insertion order is the historical CLI/update order. CSV and chart order are distinct.
 ETFS = {
     '159915': ETF('创业板 ETF', date(2022, 9, 19), 'SZSE', coverage=True),
@@ -42,19 +29,11 @@ DAILY_FIELDS = ('etf', 'trade_date', *ETF_READINGS, 'status', *TERM_FIELDS,
                 'standard_contracts', 'missing_in_used_terms')
 HO_FIELDS = ('trade_date', *HO_FIXED, 'status', *HO_NEAREST, 'nearest_dte', *TERM_FIELDS)
 
-COMPARISON_CSV = 'three_markets_vix30.csv'
-ETF_PAGE = 'three_markets_vix30.html'
-HO_PAGE = 'ho_vix30.html'
-REPORTS = (COMPARISON_CSV, ETF_PAGE, HO_PAGE)
+REPORTS = ('three_markets_vix30.csv', 'three_markets_vix30.html', 'ho_vix30.html')
+COMPARISON_CSV, ETF_PAGE, HO_PAGE = REPORTS
 
-
-def ledger_name(market: str) -> str:
-    return f'{market}_vix30_daily.csv'
-
-
-def chain_name(etf: str) -> str:
-    return f'{etf}_chain.csv.gz'
-
+def ledger_name(market: str) -> str: return f'{market}_vix30_daily.csv'
+def chain_name(etf: str) -> str: return f'{etf}_chain.csv.gz'
 
 def coverage_path(chain_path: Path) -> Path:
     return chain_path.with_name(chain_path.name.removesuffix('.gz').removesuffix('.csv') + '_coverage.csv')

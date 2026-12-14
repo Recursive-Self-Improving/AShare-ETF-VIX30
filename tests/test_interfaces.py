@@ -10,7 +10,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from etf_vix30 import DAILY_FIELDS, read_chain
+from etf_vix30 import DAILY_FIELDS, chain_days, read_chain
 from fetch_chinext import FIELDS
 from qvix_snapshots import BAR_FIELDS, POINT_FIELDS
 
@@ -52,6 +52,16 @@ class InterfaceTests(unittest.TestCase):
         expiry = date(2024, 4, 3)
         self.assertEqual(books[DAY][expiry][100], {'C': 4, 'P': 3})
         self.assertEqual(settlements[DAY][expiry][100], {'C': 5, 'P': 4})
+
+    def test_interleaved_chain_reprices_earlier_days_and_keeps_one_shot_calendar(self):
+        self.write_chain((DAY, NEXT))
+        missing = date(2024, 3, 6)
+        rates = {DAY: 1.6, NEXT: 1.7, missing: 1.8}
+        rows = list(chain_days('510050', self.chain, DAY, missing, rates, iter(rates)))
+        self.assertEqual([row['trade_date'] for row in rows], [DAY, NEXT, missing])
+        self.assertEqual([row['standard_contracts'] for row in rows], [4, 4, 0])
+        self.assertEqual(rows[0]['status'], 'exact_30d')
+        self.assertEqual(rows[-1]['status'], 'missing_chain')
 
     def test_external_reference_lends_rates_but_never_supplies_extra_sessions(self):
         self.write_chain([DAY])

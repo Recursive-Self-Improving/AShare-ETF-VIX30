@@ -1,81 +1,49 @@
-"""HO settlement-based strip variance and near-ATM Black implied variance."""
+"""HO strip variance and near-ATM Black implied variance from settlements."""
 from __future__ import annotations
-
-import math
-from collections.abc import Mapping
-from datetime import date
-
+from math import erfc, log, sqrt
 from ..markets import HO_FIXED, HO_NEAREST
 from .variance import TARGET, Book, annual_pct, fixed_30_pct, price_term
 
-Maturity = tuple[date, str]
-
-
 def atm_total_variance(fwd: float, strike: float, undiscounted_otm: float) -> float | None:
-    # Invert in total standard deviation, so the result is sigma^2 * T.
-    call = strike >= fwd
-    if not 0 < undiscounted_otm < (fwd if call else strike):
-        return None
-    log_fk = math.log(fwd / strike)
-    lo, hi = 0.0, 16.0
+    """Invert the cheaper option in total standard deviation. sign is +1 for calls."""
+    if not 0 < undiscounted_otm < min(fwd, strike): return None
+    sign = 1 if strike >= fwd else -1
+    log_fk, lo, hi = log(fwd / strike), 0.0, 16.0
     for _ in range(56):
         s = (lo + hi) / 2
         d1 = log_fk / s + s / 2
         d2 = d1 - s
-        if call:
-            price = (fwd * math.erfc(-d1 / math.sqrt(2)) - strike * math.erfc(-d2 / math.sqrt(2))) / 2
-        else:
-            price = (strike * math.erfc(d2 / math.sqrt(2)) - fwd * math.erfc(d1 / math.sqrt(2))) / 2
-        if price < undiscounted_otm:
-            lo = s
-        else:
-            hi = s
+        price = sign * (fwd * erfc(-sign * d1 / sqrt(2)) - strike * erfc(-sign * d2 / sqrt(2))) / 2
+        lo, hi = (s, hi) if price < undiscounted_otm else (lo, s)
     return ((lo + hi) / 2) ** 2
 
-
 def term(book: Book, days: int, rate_pct: float) -> tuple[float | None, float | None, int]:
-    """The ATM estimate does not depend on having both wings of the strip."""
     priced = price_term(book, days, rate_pct, strict_floor=False)
     star, fwd = priced.strike, priced.forward
-    if star is None or fwd is None:
-        return None, None, 0
+    if fwd is None: return None, None, 0
     otm = book[star]['C' if star >= fwd else 'P']
-    assert otm is not None  # The parity strike has two prices.
-    atm = atm_total_variance(fwd, star, priced.growth * otm)
-    return priced.total, atm, priced.count
+    return priced.total, atm_total_variance(fwd, star, priced.growth * otm), priced.count
 
-
-def daily(day: date, books: Mapping[str, Book], lower: Maturity | None,
-          upper: Maturity | None, rate: float | None) -> dict:
-    """Calculate HO diagnostics from exchange-dated maturities already selected for the day."""
-    row = {'trade_date': day, 'shibor_1m_pct': rate}
+def daily(day, books, lower, upper, rate):
+    row = dict(trade_date=day, shibor_1m_pct=rate)
     if not books or rate is None:
         return dict(row, status='no_ho' if not books else 'missing_rate')
     values = {}
     for side, node in [('short', lower), ('long', upper)]:
-        if node is None:
-            continue
+        if node is None: continue
         expiry, month = node
         days = (expiry - day).days
         if days not in values:
             values[days] = term(books[month], days, rate)
-        row[side + '_expiry'] = expiry
-        row[side + '_strikes'] = values[days][2]
-
+        row[side + '_expiry'], row[side + '_strikes'] = expiry, values[days][2]
     if values:
-        days = min(values, key=lambda d: (abs(d - TARGET), d))
-        row['nearest_dte'] = days
-        for i, name in enumerate(HO_NEAREST):
-            total = values[days][i]
-            if total is not None:
-                row[name] = annual_pct(total, days)
-    if lower is None or upper is None:
-        return dict(row, status='no_bracket')
+        nearest = min(values, key=lambda d: (abs(d - TARGET), d))
+        row['nearest_dte'] = nearest
+        row.update((k, annual_pct(v, nearest)) for k, v in zip(HO_NEAREST, values[nearest]) if v is not None)
+    if lower is None or upper is None: return dict(row, status='no_bracket')
     d1, d2 = min(values), max(values)
-    for i, name in enumerate(HO_FIXED):
-        reading = fixed_30_pct(d1, values[d1][i], d2, values[d2][i])
-        if reading is not None:
+    for name, a, b in zip(HO_FIXED, values[d1], values[d2]):
+        if (reading := fixed_30_pct(d1, a, d2, b)) is not None:
             row[name] = reading
-    if 'vix30_pct' not in row:
-        return dict(row, status='insufficient_chain')
-    return dict(row, status='exact_30d' if d1 == d2 else 'interpolated')
+    status = 'exact_30d' if d1 == d2 else 'interpolated'
+    return dict(row, status=status if 'vix30_pct' in row else 'insufficient_chain')
