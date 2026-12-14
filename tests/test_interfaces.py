@@ -1,7 +1,9 @@
 """Small public API and CLI round trips in a caller's own directory."""
 import csv
+import gzip
 import io
 import json
+import lzma
 import re
 import subprocess
 import sys
@@ -74,6 +76,31 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(row['shibor_1m_pct'], '1.6')
         self.assertNotEqual(row['legacy_vix30_pct'], row['qvix_estimate_pct'])
         self.assertFalse((self.root / '510050_vix30_daily.csv').exists())
+
+    def test_old_chain_argument_reads_xz_with_coverage_but_honors_an_explicit_gzip(self):
+        self.write_chain((DAY, NEXT))
+        xz = self.root / '159915_chain.csv.xz'
+        gz = xz.with_suffix('.gz')
+        xz.write_bytes(lzma.compress(self.chain.read_bytes()))
+        (self.root / '159915_chain_coverage.csv').write_text(
+            f'trade_date,expiry,listed_standard_contracts\n{DAY},2024-04-03,6\n')
+
+        def run(path):
+            self.cli('etf_vix30.py', '159915', '--chain', path.name, '--reference', 'rates.csv', '--out', 'day.csv')
+            with (self.root / 'day.csv').open(encoding='utf-8-sig', newline='') as stream:
+                return list(csv.DictReader(stream))
+
+        rows = run(xz)
+        self.assertEqual(rows[0]['missing_in_used_terms'], '2')
+        self.assertEqual([row['trade_date'] for row in rows], [str(DAY), str(NEXT)])
+        self.assertEqual(run(gz), rows)
+        self.assertFalse(gz.exists())
+        self.write_chain((DAY,))
+        gz.write_bytes(gzip.compress(self.chain.read_bytes()))
+        self.assertEqual(run(gz), rows[:1])
+        self.assertEqual(run(xz), rows)
+        xz.unlink()
+        self.assertEqual(run(xz), rows[:1])
 
     def test_snapshot_cli_writes_both_csv_formats_to_stdout(self):
         with (self.root / 'quotes.csv').open('w', newline='') as f:

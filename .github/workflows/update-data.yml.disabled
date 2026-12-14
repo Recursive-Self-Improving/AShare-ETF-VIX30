@@ -33,7 +33,7 @@ jobs:
       - name: Commit and push generated data
         id: commit
         run: |
-          git add -- '*_vix30_daily.csv' '*_chain.csv.gz' 159915_chain_coverage.csv \
+          git add -- '*_vix30_daily.csv' '*_chain.csv.xz' 159915_chain_coverage.csv \
             three_markets_vix30.csv three_markets_vix30.html ho_vix30.html
           if git diff --cached --quiet; then
             exit 0

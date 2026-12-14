@@ -2,7 +2,7 @@
 from collections import Counter
 from datetime import date
 from .chains import chain_days
-from .files import load_ledger, merge_slice, sessions, text_record, write_ledger
+from .files import load_ledger, merge_slice, sessions, storage_path, text_record, write_ledger
 from .markets import (DAILY_FIELDS, ETF_READINGS, ETFS, HO_FIELDS, HO_READINGS, LISTING_DATES,
                       chain_name, coverage_path, ledger_name)
 
@@ -10,7 +10,8 @@ def rebuild_ledgers(root, stage):
     tables = {'ho': load_ledger(root / ledger_name('ho'))}
     for market, first in LISTING_DATES.items():
         rates = sessions(root / ledger_name(market), first, None)
-        rows = chain_days(market, root / chain_name(market), first, date.max, rates, rates)
+        chain = storage_path(root / chain_name(market))
+        rows = chain_days(market, chain, first, date.max, rates, rates)
         tables[market] = {str(r['trade_date']): text_record(DAILY_FIELDS, r) for r in rows}
         write_ledger(stage / ledger_name(market), DAILY_FIELDS, tables[market])
     return tables
@@ -43,7 +44,8 @@ def stage_market(root, stage, market, first, end, table, incoming, chain):
     if not accepted: return False
     counts = {d: n for d, r in accepted.items() if (n := int(r.get('standard_contracts') or 0))}
     if counts:
-        merge_slice(root / chain.name, chain, stage / chain.name, counts, check_counts=True)
+        history = storage_path(root / chain.name)
+        merge_slice(history, chain, stage / history.name, counts, check_counts=True)
         if ETFS[market].coverage:
             path = coverage_path(chain)
             merge_slice(root / path.name, path, stage / path.name, counts, check_counts=False)

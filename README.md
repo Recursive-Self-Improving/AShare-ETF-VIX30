@@ -23,12 +23,16 @@
 在仓库目录运行，Python 3.10+ 标准库：
 
 ```sh
-python3 update_vix30.py --from-chains             # 离线：用三个 *_chain.csv.gz、各自的交易日和利率重建
-python3 etf_vix30.py 159915 --chain 159915_chain.csv.gz --end 2024-09-30 --out /tmp/cyb.csv
+python3 update_vix30.py --from-chains             # 用本地期权链、各自的交易日和利率离线重建
+python3 etf_vix30.py 159915 --chain 159915_chain.csv.xz --end 2024-09-30 --out /tmp/cyb.csv
 python3 qvix_compare.py --chart qvix_vs_optbbs.html --details /tmp/qvix-errors.csv
 ```
 
 最后一条才读取参考数据：逐市场、逐日对齐，给出配对数、缺失数、偏差（复算减发布）、MAE、RMSE、最大绝对误差所在日。新生成的 `qvix_vs_optbbs.html` 按相同顺序画三张图，每张在新旧两版之外保留对应 ETF 的论坛收盘作虚线参考；拖动可独立缩放，悬停看同日数值。本地图与明细写到**新路径**，不随 Pages 发布。只选固定镜像可加 `--reference mirror`；若已有文件，`--offline --raw-file /path/to/k.csv --mirror-dir /path/to/qvix-group` 不访问网络。
+
+仓库里的三份期权链使用标准 `*_chain.csv.xz`，可用 `xz -dc` 解压。直接下载仓库文件时请用新后缀。离线 ZIP 仍提供同名的 `*_chain.csv.gz`。两种压缩格式解出的 CSV 完全相同，运行脚本时无需手动解压。
+
+`--chain` 支持 CSV、CSV.XZ 和 CSV.GZ，优先使用指定的文件。若指定的 `*_chain.csv.gz` 或 `*_chain.csv.xz` 不存在，脚本会在同目录查找另一种压缩格式。因此旧命令与上面的示例在仓库和解压后的 ZIP 中都能运行。
 
 数据对账依据：
 
@@ -116,7 +120,9 @@ python3 -m unittest discover -v
 
 测试包含交易所文件样本、缺失数据与换月边界、增量更新失败隔离，以及从 ZIP 解压到新目录后运行 `--from-chains` 的全量回归。后者会逐字节比对仓库里的日表、公开 CSV、两张 HTML 及重复生成的 ZIP。修改图表时，请通过 `python3 update_vix30.py --from-chains` 重新生成产物，核对差异后再运行测试。
 
-**离线 ZIP** 只打包 `vix30/publication.py` 的 `ENTRIES` 中列出的源码和静态资源，以及 `PRODUCTS` 中已有的行情和报表。新增或重命名运行时模块、脚本或静态资源时，同步更新 `ENTRIES`。打包时会拒绝缺失或通过符号链接引入的源码和静态资源。解压后的重建无需 Git。
+**期权链存储**由 `vix30/files.py` 的 `storage_path` 选择。自动重建和增量更新优先使用 XZ，只有 gzip 时沿用 gzip。更新程序将临时下载的行情按交易日合入原格式，创业板的挂牌数量仍保存在 `159915_chain_coverage.csv`。
+
+**离线 ZIP** 只打包 `vix30/publication.py` 的 `ENTRIES` 中列出的源码和静态资源，以及 `PRODUCTS` 中已有的行情和报表。`PRODUCTS` 使用下载包内的文件名。打包程序会将 XZ 直接转成包内的 gzip，无需在仓库保留两份期权链。新增或重命名运行时模块、脚本或静态资源时，同步更新 `ENTRIES`。打包时会拒绝缺失或通过符号链接引入的源码和静态资源。解压后的重建无需 Git。
 
 ## 能回到哪一天
 

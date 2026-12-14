@@ -1,6 +1,6 @@
-"""CSV, gzip and atomic file replacement for downloads, ledgers and reports."""
+"""CSV, XZ, gzip and atomic file replacement for downloads, ledgers and reports."""
 from __future__ import annotations
-import csv, gzip, heapq, io
+import csv, gzip, heapq, io, lzma
 from collections import Counter
 from contextlib import contextmanager, ExitStack
 from datetime import date
@@ -19,15 +19,32 @@ def temporary_output(path):
     finally:
         tmp.unlink(missing_ok=True)
 
+def storage_path(path: Path) -> Path:
+    """Prefer the repository's XZ chain, retaining gzip in extracted downloads."""
+    if path.name.endswith(('_chain.csv.gz', '_chain.csv.xz')):
+        for suffix in ('.xz', '.gz'):
+            candidate = path.with_suffix(suffix)
+            if candidate.is_file():
+                return candidate
+    return path
+
 def open_slice(path: Path) -> TextIO:
-    opener = gzip.open if path.suffix == '.gz' else open
+    # An explicit existing --chain path wins even if both encodings are present.
+    if not path.exists():
+        path = storage_path(path)
+    opener = {'.xz': lzma.open, '.gz': gzip.open}.get(path.suffix, open)
     return opener(path, 'rt', encoding='utf-8-sig')
+
+def gzip_writer(raw):
+    # Keep temporary names, ZIP member names and timestamps out of the gzip header.
+    return gzip.GzipFile(filename='', fileobj=raw, mode='wb', compresslevel=9, mtime=0)
 
 @contextmanager
 def slice_writer(path, *, compressed):
-    # Neither a temporary name nor a timestamp should enter the gzip header.
     with temporary_output(path) as tmp, tmp.open('wb') as raw:
-        out = gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) if compressed else raw
+        out = raw
+        if compressed:
+            out = lzma.open(raw, 'wb', preset=6) if path.suffix == '.xz' else gzip_writer(raw)
         with io.TextIOWrapper(out, encoding='utf-8', newline='') as stream:
             yield stream
 
@@ -94,9 +111,11 @@ def merge_slice(old_path, new_path, output, days, *, check_counts):
         new = stack.enter_context(open_slice(new_path))
         header = new.readline()
         if not header.startswith('trade_date,'): raise ValueError(f'{new_path}: 无效的行情表头')
+        if not old_path.exists():
+            old_path = storage_path(old_path)
         old = stack.enter_context(open_slice(old_path)) if old_path.is_file() else ()
         if old and old.readline() != header: raise ValueError(f'{new_path}: 行情表头与历史不一致')
-        with slice_writer(output, compressed=output.suffix == '.gz') as stream:
+        with slice_writer(output, compressed=output.suffix in ('.gz', '.xz')) as stream:
             stream.write(header)
             retained, fresh = selected(old, old_path, False), selected(new, new_path, True)
             stream.writelines(heapq.merge(retained, fresh, key=lambda line: line[:10]))

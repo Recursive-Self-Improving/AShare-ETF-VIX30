@@ -3,6 +3,7 @@
 import argparse, csv, fcntl, logging, os, sys
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
+from lzma import LZMAError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
@@ -62,7 +63,7 @@ def update(start, end, cache, stage):
         try:
             if not merge_market(market, first, end, tables[market], rates, cache, slices, dest):
                 continue
-        except (OSError, ValueError, KeyError, BadZipFile, csv.Error, EOFError) as exc:
+        except (OSError, ValueError, KeyError, BadZipFile, csv.Error, EOFError, LZMAError) as exc:
             failed = True
             print(f'{market} 未发布，保留原历史：{exc}', file=sys.stderr, flush=True)
             continue

@@ -3,6 +3,7 @@ import csv
 import gzip
 import io
 import json
+import lzma
 import subprocess
 import sys
 import unittest
@@ -179,8 +180,54 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse((self.root / private.name).exists())
         self.assertTrue(all((self.root / name).is_file() for name in updater.REPORTS))
 
+    def test_gzip_update_replaces_only_the_requested_day_in_xz(self):
+        chain = self.root / '510050_chain.csv.xz'
+        older = '2024-03-01,2024-04-24,2.1,P,0.12,1,0.1\n'
+        original = f'{DAY},2024-04-24,2.1,P,0.12,1,0.1\n'
+        corrected = f'{DAY},2024-04-24,2.3,C,0.12,2,\n'
+        chain.write_bytes(lzma.compress((HEADER + older + original).encode()))
+
+        def fetch(market, first, end, rates, path):
+            if market != '510050':
+                return []
+            path.write_bytes(gzip.compress((HEADER + corrected).encode()))
+            return [dict(trade_date=DAY, etf=market, status='insufficient_chain', standard_contracts=1)]
+
+        self.assertEqual(self.update(lambda *_: {DAY: 2}, fetch), 0)
+        self.assertEqual(lzma.decompress(chain.read_bytes()).decode(), HEADER + older + corrected)
+        self.assertFalse(chain.with_suffix('.gz').exists())
+
+    def test_bad_count_keeps_the_previous_xz_intact(self):
+        chain = self.root / '588000_chain.csv.xz'
+        original = lzma.compress((HEADER + f'{DAY},2024-04-24,2.1,P,0.12,1,0.1\n').encode())
+        chain.write_bytes(original)
+        incoming = self.root / 'incoming.csv.gz'
+        incoming.write_bytes(gzip.compress(HEADER.encode()))
+        with self.assertRaisesRegex(ValueError, '合约行数'):
+            updater.merge_slice(chain, incoming, chain, {str(DAY): 1}, check_counts=True)
+        self.assertEqual(chain.read_bytes(), original)
+
 
 class OfflineBundleTests(unittest.TestCase):
+    def test_bundle_encodes_staged_xz_as_gzip_without_installing_a_second_copy(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / 'stage'
+            stage.mkdir()
+            name = '159915_chain.csv.xz'
+            gz = '159915_chain.csv.gz'
+            data = (HEADER + f'{DAY},2024-04-24,2.1,P,0.12,1,\n').encode()
+            (root / name).write_bytes(lzma.compress(b'old'))
+            (stage / name).write_bytes(lzma.compress(data))
+            publication.build_bundle(root, stage, ())
+            with ZipFile(stage / updater.BUNDLE) as bundle:
+                self.assertEqual(bundle.namelist(), [gz])
+                self.assertEqual(gzip.decompress(bundle.read(gz)), data)
+            publication.install(root, stage)
+            self.assertEqual(lzma.decompress((root / name).read_bytes()), data)
+            self.assertFalse((root / gz).exists())
+            self.assertFalse((stage / gz).exists())
+
     def test_bundle_rejects_a_link_in_place_of_a_declared_source(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -191,6 +238,27 @@ class OfflineBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'vix30/chains.py'):
                 publication.build_bundle(root, root, ('vix30/chains.py',))
 
+    def test_bundle_rejects_a_link_in_place_of_an_xz_chain(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chain = root / '510050_chain.csv.xz'
+            private = root / 'private.xz'
+            private.write_bytes(lzma.compress(b'private'))
+            chain.symlink_to(private)
+            with self.assertRaisesRegex(ValueError, chain.name):
+                publication.build_bundle(root, root, ())
+
+    def test_bad_xz_preserves_the_previous_download_even_with_a_stale_gzip(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / updater.BUNDLE
+            bundle.write_bytes(b'previous')
+            (root / '510050_chain.csv.gz').write_bytes(gzip.compress(HEADER.encode()))
+            (root / '510050_chain.csv.xz').write_bytes(b'bad xz')
+            with self.assertRaises(lzma.LZMAError):
+                publication.build_bundle(root, root, ())
+            self.assertEqual(bundle.read_bytes(), b'previous')
+
     def test_extracted_download_rebuilds_every_published_file_and_itself(self):
         # The tracked outputs are the fixtures. Run from a different cwd, with no
         # PYTHONPATH/user packages to mask any source missing from the archive.
@@ -200,6 +268,11 @@ class OfflineBundleTests(unittest.TestCase):
             (stage / 'qvix.py').write_text('# unrelated staged file')
             updater.build_bundle(stage)
             with ZipFile(stage / updater.BUNDLE) as bundle:
+                self.assertEqual(bundle.namelist(), list(publication.ENTRIES + publication.PRODUCTS))
+                for market in etf_vix30.LISTING_DATES:
+                    chain = updater.ROOT / f'{market}_chain.csv.xz'
+                    data = gzip.decompress(bundle.read(f'{market}_chain.csv.gz'))
+                    self.assertTrue(data == lzma.decompress(chain.read_bytes()), chain.name)
                 self.assertEqual(bundle.read('qvix.py'), (updater.ROOT / 'qvix.py').read_bytes())
                 self.assertIn('vix_chart.js', bundle.namelist())
                 self.assertNotIn('qvix_vs_optbbs.html', bundle.namelist())

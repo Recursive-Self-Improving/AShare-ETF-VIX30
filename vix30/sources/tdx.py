@@ -48,5 +48,5 @@ def chain_parser(description, markets=None):
     if markets: parser.add_argument('etf', choices=markets)
     parser.add_argument('--start', required=True, type=date.fromisoformat)
     parser.add_argument('--end', required=True, type=date.fromisoformat)
-    parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--out', required=True, type=Path, help='write XZ for a .xz suffix, otherwise gzip')
     return parser

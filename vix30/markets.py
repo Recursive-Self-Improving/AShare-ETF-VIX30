@@ -33,7 +33,10 @@ REPORTS = ('three_markets_vix30.csv', 'three_markets_vix30.html', 'ho_vix30.html
 COMPARISON_CSV, ETF_PAGE, HO_PAGE = REPORTS
 
 def ledger_name(market: str) -> str: return f'{market}_vix30_daily.csv'
+# The download and temporary source slices retain the public gzip names.
 def chain_name(etf: str) -> str: return f'{etf}_chain.csv.gz'
 
 def coverage_path(chain_path: Path) -> Path:
-    return chain_path.with_name(chain_path.name.removesuffix('.gz').removesuffix('.csv') + '_coverage.csv')
+    if chain_path.suffix in ('.gz', '.xz'):
+        chain_path = chain_path.with_suffix('')
+    return chain_path.with_name(chain_path.name.removesuffix('.csv') + '_coverage.csv')

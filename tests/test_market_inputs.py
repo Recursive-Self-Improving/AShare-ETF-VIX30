@@ -3,6 +3,7 @@ import csv
 import gzip
 import io
 import json
+import lzma
 import math
 import unittest
 from datetime import date, datetime, timedelta
@@ -147,10 +148,12 @@ class FeedTests(unittest.TestCase):
 
     def test_sse_writer_round_trips_dates_prices_and_blanks(self):
         with TemporaryDirectory() as tmp:
-            out = Path(tmp) / 'chain.csv.gz'
             row = (20240304, 20240327, '2.500', 'P', '0.2000', '1', '')
-            fetch_sse_etf.write_chain(out, [row])
-            with gzip.open(out, 'rt') as f:
-                header, result = list(csv.reader(f))
-            self.assertEqual(tuple(header), fetch_chinext.FIELDS)
-            self.assertEqual(result, ['2024-03-04', '2024-03-27', *row[2:]])
+            for suffix, codec in (('gz', gzip), ('xz', lzma)):
+                with self.subTest(suffix=suffix):
+                    out = Path(tmp) / f'chain.csv.{suffix}'
+                    fetch_sse_etf.write_chain(out, [row])
+                    with codec.open(out, 'rt') as f:
+                        header, result = list(csv.reader(f))
+                    self.assertEqual(tuple(header), fetch_chinext.FIELDS)
+                    self.assertEqual(result, ['2024-03-04', '2024-03-27', *row[2:]])

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """用 ETF 标准合约收盘价独立复算 QVIX，并用结算价复算旧版固定 30 天类 VIX（年化 %）。
 
-python3 etf_vix30.py 510050 --chain 510050_chain.csv.gz --out /tmp/50.csv
+python3 etf_vix30.py 510050 --chain 510050_chain.csv.xz --out /tmp/50.csv
 日期 YYYY-MM-DD，cp=C/P，strike、close、settle 单位为元/份，两套价格不互补。
 --reference 只读同日 1M Shibor；默认取本 ETF 的逐日表。计算约定、误差核验见 README。
 """
@@ -14,7 +14,7 @@ import fetch_chinext, fetch_sse_etf
 from qvix import CLOSE, estimate, parity_forward, strip_variance
 from vix30.calculations.etf import settlement_vix30 as _settlement_vix30
 from vix30.chains import chain_days, daily_rows, listed_strips, read_chain
-from vix30.files import sessions, write_daily
+from vix30.files import sessions, storage_path, write_daily
 from vix30.markets import DAILY_FIELDS, ETFS, LISTING_DATES, chain_name, coverage_path, ledger_name
 
 __all__ = ['CLOSE', 'DAILY_FIELDS', 'LISTING_DATES', '_settlement_vix30', 'chain_days', 'coverage_path', 'estimate',
@@ -33,7 +33,7 @@ def fetch_days(etf, start, end, rates, chain_path):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('etf', choices=LISTING_DATES)
-    p.add_argument('--chain', type=Path, help='已有的标准合约链；不指定则下载到当前目录')
+    p.add_argument('--chain', type=Path, help='已有的标准合约链（CSV、CSV.XZ 或 CSV.GZ），未指定时下载到当前目录')
     p.add_argument('--reference', type=Path, help='含同日 1M Shibor 的逐日表')
     p.add_argument('--start', type=date.fromisoformat)
     p.add_argument('--end', type=date.fromisoformat)
@@ -48,7 +48,7 @@ def main():
         calendar = rates if reference.resolve() == own_ledger.resolve() else ()
         rows = list(chain_days(args.etf, args.chain, start, end, rates, calendar))
     else:
-        chain = Path(chain_name(args.etf))
+        chain = storage_path(Path(chain_name(args.etf)))
         with TemporaryDirectory(dir=chain.parent) as directory:
             staged = Path(directory) / chain.name
             rows = fetch_days(args.etf, start, end, rates, staged)
