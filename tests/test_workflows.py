@@ -239,6 +239,36 @@ class PublicationTests(unittest.TestCase):
             updater.merge_slice(chain, incoming, chain, {str(DAY): 1}, check_counts=True)
         self.assertEqual(chain.read_bytes(), original)
 
+    def test_in_place_merge_through_old_gzip_name_survives_offline_rebuild(self):
+        first = f'{DAY},2024-04-24,2.1,P,0.12,1,0.1\n'
+        extra = f'{DAY},2024-04-24,2.3,C,0.14,2,0.11\n'
+        for market in etf_vix30.LISTING_DATES:
+            (self.root / updater.ledger_name(market)).write_text(f'trade_date,shibor_1m_pct\n{DAY},2\n')
+            (self.root / f'{market}_chain.csv.xz').write_bytes(lzma.compress((HEADER + first).encode()))
+
+        old = self.root / '510050_chain.csv.gz'
+        incoming = self.root / 'incoming.csv.gz'
+        incoming.write_bytes(gzip.compress((HEADER + first + extra).encode()))
+        updater.merge_slice(old, incoming, old, {str(DAY): 2}, check_counts=True)
+        with updater.open_slice(old) as stream:
+            self.assertEqual(stream.read(), HEADER + first + extra)
+        updater.rebuild_from_chains(self.stage)
+        ledger = updater.load_ledger(self.root / updater.ledger_name('510050'))
+        self.assertEqual(ledger[str(DAY)]['standard_contracts'], '2')
+        self.assertFalse(old.exists())
+
+    def test_merge_through_missing_xz_name_respects_a_separate_output(self):
+        stored = self.root / '510050_chain.csv.gz'
+        original = HEADER + '2024-03-01,2024-04-24,2.1,P,0.12,1,0.1\n'
+        stored.write_bytes(gzip.compress(original.encode()))
+        incoming = self.root / 'incoming.csv'
+        added = f'{DAY},2024-04-24,2.3,C,0.14,2,0.11\n'
+        incoming.write_text(HEADER + added)
+        output = self.root / 'export.csv.xz'
+        updater.merge_slice(stored.with_suffix('.xz'), incoming, output, {str(DAY): 1}, check_counts=True)
+        self.assertEqual(lzma.decompress(output.read_bytes()).decode(), original + added)
+        self.assertEqual(gzip.decompress(stored.read_bytes()).decode(), original)
+
 
 class OfflineBundleTests(unittest.TestCase):
     def test_bundle_encodes_staged_xz_as_gzip_without_installing_a_second_copy(self):

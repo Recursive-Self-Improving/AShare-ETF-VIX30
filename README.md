@@ -120,7 +120,7 @@ python3 -m unittest discover -v
 
 测试包含交易所文件样本、缺失数据与换月边界、增量更新失败隔离，以及从 ZIP 解压到新目录后运行 `--from-chains` 的全量回归。后者会逐字节比对仓库里的日表、公开 CSV、两张 HTML 及重复生成的 ZIP。修改图表时，请通过 `python3 update_vix30.py --from-chains` 重新生成产物，核对差异后再运行测试。
 
-**期权链存储**由 `vix30/files.py` 的 `storage_path` 选择。自动重建和增量更新优先使用 XZ，只有 gzip 时沿用 gzip。更新程序将临时下载的行情按交易日合入原格式，创业板的挂牌数量仍保存在 `159915_chain_coverage.csv`。
+**期权链存储**由 `vix30/files.py` 的 `storage_path` 选择。自动重建和增量更新优先使用 XZ，只有 gzip 时沿用 gzip。`merge_slice` 原地合并时写回实际读取的文件。例如，指定的 gzip 不存在而同名 XZ 存在时，会直接更新 XZ。另存时仍使用指定的输出路径。创业板的挂牌数量仍保存在 `159915_chain_coverage.csv`。
 
 **离线 ZIP** 只打包 `vix30/publication.py` 的 `ENTRIES` 中列出的源码和静态资源，以及 `PRODUCTS` 中已有的行情和报表。`PRODUCTS` 使用下载包内的文件名。打包程序会将 XZ 直接转成包内的 gzip，无需在仓库保留两份期权链。新增或重命名运行时模块、脚本或静态资源时，同步更新 `ENTRIES`。打包时会拒绝缺失或通过符号链接引入的源码和静态资源。解压后的重建无需 Git。
 

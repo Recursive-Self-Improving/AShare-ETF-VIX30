@@ -28,10 +28,12 @@ def storage_path(path: Path) -> Path:
                 return candidate
     return path
 
+def _slice_path(path: Path) -> Path:
+    """Honor an explicit file even when both encodings are present."""
+    return path if path.exists() else storage_path(path)
+
 def open_slice(path: Path) -> TextIO:
-    # An explicit existing --chain path wins even if both encodings are present.
-    if not path.exists():
-        path = storage_path(path)
+    path = _slice_path(path)
     opener = {'.xz': lzma.open, '.gz': gzip.open}.get(path.suffix, open)
     return opener(path, 'rt', encoding='utf-8-sig')
 
@@ -111,12 +113,14 @@ def merge_slice(old_path, new_path, output, days, *, check_counts):
         new = stack.enter_context(open_slice(new_path))
         header = new.readline()
         if not header.startswith('trade_date,'): raise ValueError(f'{new_path}: 无效的行情表头')
-        if not old_path.exists():
-            old_path = storage_path(old_path)
-        old = stack.enter_context(open_slice(old_path)) if old_path.is_file() else ()
+        history = _slice_path(old_path)
+        # An in-place merge must replace the history it read, including a suffix fallback.
+        if output.absolute() == old_path.absolute():
+            output = history
+        old = stack.enter_context(open_slice(history)) if history.is_file() else ()
         if old and old.readline() != header: raise ValueError(f'{new_path}: 行情表头与历史不一致')
         with slice_writer(output, compressed=output.suffix in ('.gz', '.xz')) as stream:
             stream.write(header)
-            retained, fresh = selected(old, old_path, False), selected(new, new_path, True)
+            retained, fresh = selected(old, history, False), selected(new, new_path, True)
             stream.writelines(heapq.merge(retained, fresh, key=lambda line: line[:10]))
             if check_counts and counts != days: raise ValueError(f'{new_path}: 合约行数与逐日统计不一致')
