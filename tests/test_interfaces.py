@@ -31,11 +31,11 @@ class InterfaceTests(unittest.TestCase):
         self.reference.write_text(f'trade_date,shibor_1m_pct\n{DAY},1.6\n{NEXT},1.7\n')
         self.chain = self.root / 'chain.csv'
 
-    def cli(self, name, *args, expected=0):
+    def cli(self, name, *args, expected=0, stdin=None):
         result = subprocess.run([sys.executable, '-ES', str(ROOT / name), *args], cwd=self.root,
-                                capture_output=True, text=True, check=False)
-        self.assertEqual(result.returncode, expected, result.stderr)
-        return result.stdout
+                                input=stdin, capture_output=True, check=False)
+        self.assertEqual(result.returncode, expected, result.stderr.decode())
+        return result.stdout.decode()
 
     def write_chain(self, days):
         with self.chain.open('w', newline='') as f:
@@ -64,6 +64,21 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual([row['standard_contracts'] for row in rows], [4, 4, 0])
         self.assertEqual(rows[0]['status'], 'exact_30d')
         self.assertEqual(rows[-1]['status'], 'missing_chain')
+
+    @unittest.skipUnless(Path('/dev/stdin').exists(), 'requires /dev/stdin')
+    def test_interleaved_pipe_matches_regular_chain(self):
+        self.write_chain((DAY, NEXT))
+        args = ('etf_vix30.py', '510050', '--reference', 'rates.csv', '--chain')
+        self.cli(*args, self.chain.name, '--out', 'expected.csv')
+        expected = (self.root / 'expected.csv').read_bytes()
+        data = self.chain.read_bytes()
+        for path, payload in (('/dev/stdin', data), ('pipe.gz', gzip.compress(data)), ('pipe.xz', lzma.compress(data))):
+            with self.subTest(path=path):
+                if path != '/dev/stdin':
+                    (self.root / path).symlink_to('/dev/stdin')
+                out = self.root / f'{Path(path).name}.csv'
+                self.cli(*args, path, '--out', out, stdin=payload)
+                self.assertEqual(out.read_bytes(), expected)
 
     def test_external_reference_lends_rates_but_never_supplies_extra_sessions(self):
         self.write_chain([DAY])

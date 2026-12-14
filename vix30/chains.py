@@ -80,7 +80,8 @@ def daily_rows(etf, chain, start, end, rates, days, *, ordered):
         yield rows[day] if day in rows else price(day, {}, {})
 
 def chain_days(etf, chain, start, end, rates, days=()):
+    # A pipe cannot be replayed, even when its gzip wrapper reports seekable().
     try:
-        yield from daily_rows(etf, chain, start, end, rates, days, ordered=True)
+        yield from daily_rows(etf, chain, start, end, rates, days, ordered=not chain.is_fifo())
     except UnsortedChainError:
         yield from daily_rows(etf, chain, start, end, rates, days, ordered=False)
