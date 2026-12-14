@@ -1,14 +1,12 @@
 """Reusable standalone HTML chart renderer. Dates with no value remain explicit JSON nulls."""
-import json
-import math
+import json, math
+from collections import namedtuple
 from html import escape
 from pathlib import Path
 from string import Template
-from typing import NamedTuple
 
 FORUM = ('forum_close_pct', '论坛收盘', '期权论坛', 'var(--text-secondary)', 1.2)
 PLOT_HEIGHT = 240
-
 
 THEME_LIGHT = ('--surface-0:#f5f6f8;--surface-1:#ffffff;--border:#e1e4e8;--grid:#eceef1;--text-primary:#191919;'
                '--text-secondary:#666666;--accent-wash:#257de01f;--series-1:#257de0;--series-2:#f47230')
@@ -19,7 +17,6 @@ STYLE = Template(Path(__file__).with_name('chart.css.in').read_text(encoding='ut
 )
 RANGES = (('1', '近 1 年'), ('3', '近 3 年'), ('5', '近 5 年'), ('all', '全部'))
 
-
 def chart_scale(rows, keys):
     peak = max((float(v) for row in rows for key in keys
                 if (v := row.get(key)) not in (None, '')), default=0)
@@ -28,63 +25,44 @@ def chart_scale(rows, keys):
     step = next(n * scale for n in (1, 2, 5, 10) if n * scale >= target)
     return max(1, math.ceil(peak / step)) * step, step
 
-
 def latest(rows, key):
     return next(((row['trade_date'], float(v)) for row in reversed(rows)
                  if (v := row.get(key)) not in (None, '')), None)
 
-
-class Curve(NamedTuple):
-    key: str
-    name: str
-    note: str
-    color: str
-    width: float
-    dashed: bool = False
-
-    def path(self) -> str:
-        dash = ' stroke-dasharray="5 4"' if self.dashed else ''
-        return f'<path style="stroke:{self.color}" stroke-width="{self.width}"{dash}/>'
-
-    def swatch(self) -> str:
-        border = 'dashed' if self.dashed else 'solid'
-        return f'<i style="border-top:{2 if self.width < 2 else 3}px {border} {self.color}"></i>'
-
-    def label(self, index: int, toggles: bool) -> str:
-        body = (f'{self.swatch()}<span class="series-name">{escape(self.name)}</span>'
-                f'<span class="series-note">{escape(self.note)}</span>')
-        if not toggles:
-            return f'<span class="series-label">{body}</span>'
-        return (f'<button type="button" class="series-label" data-series="{index}" '
-                f'aria-pressed="true">{body}</button>')
-
-    def stat(self, rows) -> str:
-        if self.key == FORUM[0]:
-            return ''
-        reading = latest(rows, self.key)
-        value = f'{reading[1]:.2f}<small>%</small>' if reading else '—'
-        when = escape(str(reading[0])) if reading else '暂无读数'
-        return (f'<div class="stat"><span class="stat-label">{self.swatch()}{escape(self.name)}</span>'
-                f'<span class="stat-value">{value}</span><span class="stat-date">{when}</span></div>')
-
+Curve = namedtuple('Curve', 'key name note color width dashed', defaults=(False,))
 
 def _grid(top: float, step: float) -> tuple[str, str]:
-    ticks, grid = [], []
+    ticks = grid = ''
     for i in range(round(top / step) + 1):
         y = PLOT_HEIGHT * (1 - i * step / top)
-        ticks.append(f'<span class="tick" style="top:{100*y/PLOT_HEIGHT:.2f}%">{i*step:g}%</span>')
-        grid.append(f'<path d="M0,{y:.2f}H1000"/>')
-    return ''.join(ticks), ''.join(grid)
-
+        ticks += f'<span class="tick" style="top:{100*y/PLOT_HEIGHT:.2f}%">{i*step:g}%</span>'
+        grid += f'<path d="M0,{y:.2f}H1000"/>'
+    return ticks, grid
 
 def chart_panel(title, code, rows, series, scale):
     """Render a panel for (key, name, note, color, width, dashed) series."""
     top, step = scale
     ticks, grid = _grid(top, step)
     curves = [Curve(*spec) for spec in series]
-    lines = ''.join(curve.path() for curve in curves)
-    legend = ''.join(curve.label(i, len(curves) > 1) for i, curve in enumerate(curves))
-    stats = ''.join(curve.stat(rows) for curve in curves)
+    lines = legend = stats = ''
+    for i, curve in enumerate(curves):
+        key, name, note, color, width, dashed = curve
+        name, note = escape(name), escape(note)
+        dash = ' stroke-dasharray="5 4"' if dashed else ''
+        lines += f'<path style="stroke:{color}" stroke-width="{width}"{dash}/>'
+        border = 'dashed' if dashed else 'solid'
+        swatch = f'<i style="border-top:{2 if width < 2 else 3}px {border} {color}"></i>'
+        body = f'{swatch}<span class="series-name">{name}</span><span class="series-note">{note}</span>'
+        if len(curves) == 1:
+            legend += f'<span class="series-label">{body}</span>'
+        else:
+            legend += f'<button type="button" class="series-label" data-series="{i}" aria-pressed="true">{body}</button>'
+        if key != FORUM[0]:
+            reading = latest(rows, key)
+            value = f'{reading[1]:.2f}<small>%</small>' if reading else '—'
+            when = escape(str(reading[0])) if reading else '暂无读数'
+            stats += (f'<div class="stat"><span class="stat-label">{swatch}{name}</span>'
+                      f'<span class="stat-value">{value}</span><span class="stat-date">{when}</span></div>')
     data = [[row['trade_date'], *(None if (v := row.get(c.key)) in (None, '') else float(v)
                                   for c in curves)] for row in rows]
     payload = json.dumps({'top': top, 'rows': data}, separators=(',', ':')).replace('<', r'\u003c')
@@ -100,7 +78,6 @@ def chart_panel(title, code, rows, series, scale):
 <g class="grid">{grid}</g><g class="series" stroke-linecap="round" stroke-linejoin="round">{lines}</g></svg>{empty}
 <div class="selection" hidden></div><div class="crosshair" hidden></div><div class="tooltip" hidden></div></div>
 <div class="axis"></div><script type="application/json" class="chart-data">{payload}</script></section>'''
-
 
 def write_page(path, title, intro, panels, footer=''):
     script = (Path(__file__).resolve().parents[2] / 'vix_chart.js').read_text(encoding='utf-8')
