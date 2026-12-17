@@ -82,6 +82,8 @@ python3 update_vix30.py --start 2000-01-01   # 从可用的最早一日回填至
 
 按品种、交易日合并；同日重算不重复，不用新切片覆盖整段历史。对照表取三个 ETF 各自交易日的并集，没有任何估计值的日期不写入 CSV。分市场 `*_vix30_daily.csv` 保留诊断行、所用期限/执行价数；图表相应断线。创业板的 `missing_in_used_terms` 为所用期限中挂牌数减有收盘价的标准合约数（含实值合约），空白表示未核对，不代表 0。上游晚发可用日期范围重取；成功时同步更新 ETF 原始标准化链、两份图表和本地 `etf_volatility_bundle.zip`。
 
+若创业板更新报 ZIP 错误，先看日志中的文件名。通达信行情包是 `szqqday.zip`，深交所调整表 `adjustments-日期.xlsx` 和挂牌表 `listings-日期.xlsx` 也采用 ZIP 格式。三者默认缓存在 `~/.cache/szse-option-159915/`，设置了 `XDG_CACHE_HOME` 时以该目录为缓存根目录。下载不完整或校验失败时最多重试两次，失败的临时文件不会替换原缓存。可直接用 `--end` 重取缺失那天，无需清空缓存。
+
 ### GitHub Actions / Pages
 
 仓库里的更新工作流文件是 `.github/workflows/update-data.yml.disabled`，当前未作为 GitHub Actions 工作流启用。文件中定义的 `Update data` 计划在每天 00:05 UTC（北京时间 08:05）运行 `python3 update_vix30.py`，也支持手动触发。启用后只提交有变动的历史数据和报表，不提交本地 ZIP。若部分数据源失败，已成功合并的市场仍会提交并发布，更新任务会标记为失败。漏跑日期可用上面的起止日期补算。

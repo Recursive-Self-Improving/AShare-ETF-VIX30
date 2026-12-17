@@ -1,13 +1,16 @@
 """Tongdaxin ETF-option archives shared by Shanghai and Shenzhen."""
-import argparse, math, os, shutil, struct, sys, time
+import argparse, math, os, shutil, struct, sys, time, zlib
 from datetime import date, timedelta
+from http.client import IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 from ..files import temporary_output
 
 BAR = struct.Struct('<IffffIIf')  # Date, OHLC, volume, open interest, settlement.
 REFRESH_SECONDS = 1800
+DOWNLOAD_ATTEMPTS = 3
 CACHE_HOME = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache'))
 TDX_ROOT = 'https://www.tdx.com.cn/products/data/data/vipdoc/'
 
@@ -20,11 +23,41 @@ def prices(data):
     for day, _, _, _, close, _, _, settle in BAR.iter_unpack(data):
         yield day, close, settle
 
-def download_zip(url, path, *, timeout):
-    with temporary_output(path) as tmp:
-        with urlopen(url, timeout=timeout) as response, tmp.open('wb') as stream:
+def _receive_zip(response, tmp):
+    headers = getattr(response, 'headers', {})
+    expected = headers.get('Content-Length')
+    try:
+        with tmp.open('wb') as stream:
             shutil.copyfileobj(response, stream)
-        ZipFile(tmp).close()  # Validate the archive before replacing the cache.
+        # A sized HTTP read can end early without raising IncompleteRead.
+        if expected and expected.isdecimal() and tmp.stat().st_size != int(expected):
+            raise BadZipFile(f'expected {expected} bytes')
+        with ZipFile(tmp) as archive:
+            if not archive.infolist(): raise BadZipFile('Empty archive')
+            if (bad := archive.testzip()) is not None:
+                raise BadZipFile(f'Corrupt ZIP member: {bad}')
+    except (BadZipFile, IncompleteRead, EOFError, zlib.error, RuntimeError) as error:
+        status = getattr(response, 'status', '?')
+        media = headers.get('Content-Type', 'unknown type')
+        raise BadZipFile(f'HTTP {status}, {media}, {tmp.stat().st_size} bytes: {error}') from error
+
+def download_zip(url, path, *, timeout):
+    """Retry transient TDX ZIP and SZSE XLSX failures before replacing a good cache."""
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with temporary_output(path) as tmp, urlopen(url, timeout=timeout) as response:
+                _receive_zip(response, tmp)
+            return
+        except (BadZipFile, URLError, TimeoutError, ConnectionError) as error:
+            if isinstance(error, HTTPError):
+                if error.code not in (408, 429, 500, 502, 503, 504): raise
+                error.close()
+            message = f'{path.name} ({attempt}/{DOWNLOAD_ATTEMPTS}): {error}'
+            if attempt == DOWNLOAD_ATTEMPTS:
+                if isinstance(error, BadZipFile): raise BadZipFile(message) from error
+                raise
+            print(f'{message}, retrying', file=sys.stderr)
+            time.sleep(attempt)
 
 def needs_refresh(path, latest, end):
     weekday_end = end - timedelta(days=max(0, end.weekday() - 4))

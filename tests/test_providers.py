@@ -6,16 +6,19 @@ import json
 import unittest
 from contextlib import redirect_stderr
 from datetime import date, timedelta
+from http.client import IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import etf_vix30
 import fetch_chinext as szse
 import fetch_sse_etf as sse
 import ho_vix30
+from vix30.sources import tdx
 from vix30.sources.sse import plan_snapshots
 from vix30.sources.szse import ADJUSTMENT_FIELDS, LISTING_FIELDS
 
@@ -25,6 +28,15 @@ NEXT = DAY + timedelta(days=1)
 
 def bar(stamp, close=.1, settle=.12):
     return szse.BAR.pack(stamp, 0, 0, 0, close, 0, 0, settle)
+
+
+def response(data, content_type='application/zip', length=None):
+    stream = io.BytesIO(data)
+    stream.status = 200
+    stream.headers = {'Content-Type': content_type}
+    if length is not None:
+        stream.headers['Content-Length'] = str(length)
+    return stream
 
 
 def xlsx(path, header, *rows):
@@ -120,6 +132,53 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual([(r['trade_date'], r['contract_code']) for r in csv.DictReader(f)],
                              [(str(DAY), '1'), (str(DAY), '2'), (str(NEXT), '2')])
         self.assertEqual(etf_vix30.listed_strips(szse.coverage_path(self.out)), {DAY: {expiry: 2}, NEXT: {expiry: 1}})
+
+    def test_szse_retries_short_and_non_zip_listings_then_reuses_only_the_good_copy(self):
+        xlsx(self.root / f'adjustments-{DAY}.xlsx', ADJUSTMENT_FIELDS)
+        expiry = date(2024, 3, 27)
+        workbook = io.BytesIO()
+        xlsx(workbook, LISTING_FIELDS,
+             ('1', '159915C2403M002500', '159915', DAY, expiry, expiry, '2.5000', 10000, '认购', '否'))
+        data = workbook.getvalue()
+        replies = [response(data[:100], length=len(data)), response(b'<html>busy</html>', 'text/html'), response(data)]
+        errors = io.StringIO()
+        with (patch.object(tdx, 'urlopen', side_effect=replies) as get, patch.object(tdx.time, 'sleep'),
+              redirect_stderr(errors)):
+            contracts = szse.contracts(self.root, DAY, DAY)
+            self.assertEqual(set(contracts), {'1'})
+            self.assertEqual(szse.contracts(self.root, DAY, DAY), contracts)
+        self.assertEqual(get.call_count, 3)
+        self.assertTrue(all('TABKEY=tab1' in call.args[0] for call in get.call_args_list))
+        name = f'listings-{DAY}.xlsx'
+        self.assertEqual((self.root / name).read_bytes(), data)
+        for detail in (name, 'HTTP 200', '100', str(len(data)), 'text/html'):
+            self.assertIn(detail, errors.getvalue())
+
+    def test_bad_member_crc_never_replaces_the_previous_archive(self):
+        path = self.root / 'szqqday.zip'
+        with ZipFile(path, 'w') as archive:
+            archive.writestr('9#1.day', bar(20240304))
+        original = path.read_bytes()
+        damaged = original.replace(bar(20240304), bar(20240305))
+        with (patch.object(tdx, 'urlopen', side_effect=lambda *a, **kw: response(damaged)) as get,
+              patch.object(tdx.time, 'sleep'), redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(BadZipFile, r'szqqday\.zip.*9#1\.day')):
+            szse.download(szse.TDX, path, refresh=True)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_interrupted_transfer_retries_but_missing_file_does_not(self):
+        path = self.root / f'listings-{DAY}.xlsx'
+        interrupted = response(b'')
+        interrupted.read = Mock(side_effect=IncompleteRead(b'PK', 100))
+        missing = HTTPError(szse.SZSE, 404, 'not found', {}, None)
+        self.addCleanup(missing.close)
+        with (patch.object(tdx, 'urlopen', side_effect=[interrupted, missing]) as get,
+              patch.object(tdx.time, 'sleep'), redirect_stderr(io.StringIO()), self.assertRaises(HTTPError)):
+            szse.dated_report('tab1', DAY, path)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_cffex_falls_back_to_daily_file_and_reuses_dated_parameters(self):
         settlements = ('合约代码,今结算\nHO2404-P-90,1\nHO2404-C-100,4\n'
