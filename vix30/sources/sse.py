@@ -5,6 +5,8 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date, timedelta
+from http.client import IncompleteRead
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from ..files import temporary_output
@@ -18,6 +20,7 @@ LISTED = 'SSE_ZQPZ_YSP_OPTZSXT_ADJUST_INFO_HYXG_SEARCH_L'
 LISTING_DATES = {code: spec.listed for code, spec in ETFS.items() if spec.exchange == 'SSE'}
 RISK_SYMBOLS = {code: ETFS[code].risk_symbol for code in LISTING_DATES}
 ACTIONS_URL = 'https://fundf10.eastmoney.com/fhsp_510050.html'
+ACTION_ATTEMPTS = 3
 SYMBOL = re.compile(r'(510050|588000)([CP])([0-9]{4})([A-Z])([0-9]{5})')
 SnapshotPlan = namedtuple('SnapshotPlan', 'risk listings actions fallback')
 
@@ -119,21 +122,43 @@ def future_expiries(etf, months, cache, query):
             raise ValueError(f'no explicit SSE expiry date for {sorted(missing)}')
         return expiries
 
-def action_days(first, last):
-    with urlopen(Request(ACTIONS_URL, headers={'User-Agent': 'Mozilla/5.0'}), timeout=20) as response:
-        html = response.read().decode('utf-8')
+def _action_dates(html):
+    """Validate both full-history tables before filtering to the requested sessions."""
     dates = set()
     for table, column in (('cfxq', 2), ('fhxq', 1)):
-        body = re.search(rf'<table[^>]*\b{table}\b[^>]*>.*?<tbody>(.*?)</tbody>', html, re.DOTALL)
-        if not body: raise ValueError(f'missing 510050 corporate action table: {table}')
-        rows = re.findall(r'<tr>(.*?)</tr>', body[1], re.DOTALL)
-        if not rows: raise ValueError(f'empty 510050 corporate action table: {table}')
+        section = re.search(rf'<table[^>]*\b{table}\b[^>]*>(.*?)</table>', html, re.DOTALL)
+        body = section and re.search(r'<tbody>(.*?)</tbody>', section[1], re.DOTALL)
+        if not body: raise ValueError(f'missing table body: {table}')
+        rows = re.findall(r'<tr\b[^>]*>(.*?)</tr>', body[1], re.DOTALL)
+        if not rows: raise ValueError(f'empty table: {table}')
         for row in rows:
-            cells = re.findall(r'<td>(.*?)</td>', row, re.DOTALL)
+            # Eastmoney sometimes serves a placeholder even though 510050 has paid dividends.
+            if '暂无分红信息' in row:
+                raise ValueError(f'{table}: 暂无分红信息')
+            cells = re.findall(r'<td\b[^>]*>(.*?)</td>', row, re.DOTALL)
             if len(cells) <= column:
-                raise ValueError(f'malformed 510050 corporate action row: {row}')
-            dates.add(ymd(date.fromisoformat(cells[column])))
-    return sorted(d for d in dates if first <= d <= last)
+                raise ValueError(f'malformed {table} row: {row[:160]}')
+            dates.add(ymd(date.fromisoformat(cells[column].strip())))
+    return dates
+
+def action_days(first, last):
+    req = Request(ACTIONS_URL, headers={'User-Agent': 'Mozilla/5.0'})
+    for attempt in range(1, ACTION_ATTEMPTS + 1):
+        try:
+            with urlopen(req, timeout=20) as response:
+                html = response.read().decode('utf-8')
+            dates = _action_dates(html)
+        except (OSError, IncompleteRead, ValueError) as error:
+            if isinstance(error, HTTPError):
+                if error.code not in (408, 429, 500, 502, 503, 504): raise
+                error.close()
+            message = f'Eastmoney 510050 corporate actions ({attempt}/{ACTION_ATTEMPTS}): {error}'
+            if attempt == ACTION_ATTEMPTS:
+                raise ValueError(message) from error
+            print(f'{message}, retrying', file=sys.stderr)
+            time.sleep(attempt)
+        else:
+            return sorted(d for d in dates if first <= d <= last)
 
 def adjustment_cutoffs(metadata, actions):
     cutoffs = {}

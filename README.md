@@ -84,6 +84,8 @@ python3 update_vix30.py --start 2000-01-01   # 从可用的最早一日回填至
 
 若创业板更新报 ZIP 错误，先看日志中的文件名。通达信行情包是 `szqqday.zip`，深交所调整表 `adjustments-日期.xlsx` 和挂牌表 `listings-日期.xlsx` 也采用 ZIP 格式。三者默认缓存在 `~/.cache/szse-option-159915/`，设置了 `XDG_CACHE_HOME` 时以该目录为缓存根目录。下载不完整或校验失败时最多重试两次，失败的临时文件不会替换原缓存。可直接用 `--end` 重取缺失那天，无需清空缓存。
 
+若 510050 日志出现“暂无分红信息”，说明[东方财富的分红拆分页面](https://fundf10.eastmoney.com/fhsp_510050.html)未返回已有的分红历史。程序会重新请求整个页面，最多重试两次。若仍无法核实，保留 510050 原历史并以非零状态退出。页面恢复后重跑原起止日期即可。分红和拆分两张表均有效时，所选区间内可以没有调整日。
+
 ### GitHub Actions / Pages
 
 仓库里的更新工作流文件是 `.github/workflows/update-data.yml.disabled`，当前未作为 GitHub Actions 工作流启用。文件中定义的 `Update data` 计划在每天 00:05 UTC（北京时间 08:05）运行 `python3 update_vix30.py`，也支持手动触发。启用后只提交有变动的历史数据和报表，不提交本地 ZIP。若部分数据源失败，已成功合并的市场仍会提交并发布，更新任务会标记为失败。漏跑日期可用上面的起止日期补算。

@@ -18,12 +18,15 @@ import etf_vix30
 import fetch_chinext as szse
 import fetch_sse_etf as sse
 import ho_vix30
-from vix30.sources import tdx
+from vix30.sources import sse as disclosures, tdx
 from vix30.sources.sse import plan_snapshots
 from vix30.sources.szse import ADJUSTMENT_FIELDS, LISTING_FIELDS
 
 DAY = date(2024, 3, 4)
 NEXT = DAY + timedelta(days=1)
+NO_DIVIDENDS = "<td align='center' colspan='5'>暂无分红信息!</td>"
+DIVIDEND = '<td>2026年</td><td>2026-12-01</td><td>2026-12-02</td><td>0.52</td><td>2026-12-07</td>'
+SPLIT = '<td>2005年</td><td>2005-02-04</td><td>份额折算</td><td>1:1.1838</td>'
 
 
 def bar(stamp, close=.1, settle=.12):
@@ -37,6 +40,12 @@ def response(data, content_type='application/zip', length=None):
     if length is not None:
         stream.headers['Content-Length'] = str(length)
     return stream
+
+
+def action_page(dividend=DIVIDEND, split=SPLIT):
+    html = (f"<table class='w782 comm cfxq'><tbody><tr>{dividend}</tr></tbody></table>"
+            f"<table class='w782 comm fhxq'><tbody><tr>{split}</tr></tbody></table>")
+    return response(html.encode(), 'text/html')
 
 
 def xlsx(path, header, *rows):
@@ -61,6 +70,58 @@ class ProviderTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.out = self.root / 'chain.csv.gz'
+
+    def test_510050_retries_no_dividend_page_and_uses_only_complete_history(self):
+        replies = [action_page(NO_DIVIDENDS), action_page(DIVIDEND.replace('2026-12-02', '2026-11-30'), ''),
+                   action_page()]
+        errors = io.StringIO()
+        with (patch.object(disclosures, 'urlopen', side_effect=replies) as get,
+              patch.object(disclosures.time, 'sleep') as sleep, redirect_stderr(errors)):
+            self.assertEqual(sse.action_days(20150209, 20261202), [20261202])
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        self.assertIn('暂无分红信息', errors.getvalue())
+        self.assertIn('fhxq', errors.getvalue())
+
+    def test_510050_valid_history_can_have_no_actions_in_range(self):
+        with patch.object(disclosures, 'urlopen', side_effect=[action_page(), action_page()]) as get:
+            self.assertEqual(sse.action_days(20261203, 20261218), [])
+            self.assertEqual(sse.action_days(20050204, 20261202), [20050204, 20261202])
+        self.assertEqual(get.call_count, 2)
+
+    def test_510050_persistent_placeholder_preserves_the_previous_chain(self):
+        with ZipFile(self.root / 'shqqday.zip', 'w') as archive:
+            archive.writestr('8#10000001.day', bar(20240304))
+        self.out.write_bytes(b'previous chain')
+        with (patch.object(sse, 'CACHE', self.root),
+              patch.object(disclosures, 'urlopen', side_effect=[action_page(NO_DIVIDENDS) for _ in range(3)]) as get,
+              patch.object(disclosures.time, 'sleep'), redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(ValueError, r'Eastmoney 510050.*3/3.*暂无分红信息')):
+            sse.fetch_chain('510050', DAY, DAY, self.out)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(self.out.read_bytes(), b'previous chain')
+
+    def test_510050_incomplete_transfer_is_retried_and_fails_as_a_market_error(self):
+        replies = [response(b'') for _ in range(3)]
+        for reply in replies:
+            reply.read = Mock(side_effect=IncompleteRead(b'partial', 100))
+        with (patch.object(disclosures, 'urlopen', side_effect=replies) as get,
+              patch.object(disclosures.time, 'sleep'), redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(ValueError, r'Eastmoney 510050.*3/3.*IncompleteRead')):
+            sse.action_days(20150209, 20261218)
+        self.assertEqual(get.call_count, 3)
+        self.assertTrue(all(reply.closed for reply in replies))
+
+    def test_510050_retries_transient_http_errors_only(self):
+        busy = HTTPError(sse.ACTIONS_URL, 503, 'unavailable', {}, None)
+        missing = HTTPError(sse.ACTIONS_URL, 404, 'not found', {}, None)
+        self.addCleanup(missing.close)
+        with (patch.object(disclosures, 'urlopen', side_effect=[busy, missing]) as get,
+              patch.object(disclosures.time, 'sleep'), redirect_stderr(io.StringIO()),
+              self.assertRaises(HTTPError) as caught):
+            sse.action_days(20150209, 20261218)
+        self.assertIs(caught.exception, missing)
+        self.assertEqual(get.call_count, 2)
 
     def test_sse_risk_and_expiry_releases_are_cached_only_after_validation(self):
         releases = []
