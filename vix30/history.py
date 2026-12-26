@@ -5,10 +5,12 @@ from .chains import chain_days
 from .files import load_ledger, merge_slice, sessions, storage_path, text_record, write_ledger
 from .markets import (DAILY_FIELDS, ETF_READINGS, ETFS, HO_FIELDS, HO_READINGS, LISTING_DATES,
                       chain_name, coverage_path, ledger_name)
+from .progress import detail, summary
 
 def rebuild_ledgers(root, stage):
     tables = {'ho': load_ledger(root / ledger_name('ho'))}
     for market, first in LISTING_DATES.items():
+        detail(f'{market} 读取本地期权链并计算逐日指标')
         rates = sessions(root / ledger_name(market), first, None)
         chain = storage_path(root / chain_name(market))
         rows = chain_days(market, chain, first, date.max, rates, rates)
@@ -39,11 +41,12 @@ def select_sessions(market, first, end, table, incoming):
 
 def stage_market(root, stage, market, first, end, table, incoming, chain):
     accepted, kept = select_sessions(market, first, end, table, incoming)
-    statuses = Counter(r['status'] for r in accepted.values())
-    print(f'{market} {first}..{end}: {len(accepted)} 个交易日，保留原值 {kept} 日；{dict(statuses)}', flush=True)
-    if not accepted: return False
+    if not accepted:
+        summary(f'{market.upper()} 无可合并的交易日，保留原值 {kept} 日')
+        return False
     counts = {d: n for d, r in accepted.items() if (n := int(r.get('standard_contracts') or 0))}
     if counts:
+        detail(f'合并期权链，核对 {sum(counts.values())} 条合约记录')
         history = storage_path(root / chain.name)
         merge_slice(history, chain, stage / history.name, counts, check_counts=True)
         if ETFS[market].coverage:
@@ -52,4 +55,7 @@ def stage_market(root, stage, market, first, end, table, incoming, chain):
     # A failed write must never expose an uncommitted reading to another market's reports.
     write_ledger(stage / ledger_name(market), HO_FIELDS if market == 'ho' else DAILY_FIELDS, table | accepted)
     table.update(accepted)
+    statuses = Counter(r['status'] for r in accepted.values())
+    counts_text = ' '.join(f'{key}={value}' for key, value in statuses.items())
+    summary(f'{market.upper()} 已暂存 {len(accepted)} 个交易日，保留原值 {kept} 日', f' | {counts_text}')
     return True

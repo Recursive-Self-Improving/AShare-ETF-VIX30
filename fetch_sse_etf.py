@@ -19,6 +19,7 @@ from bisect import bisect_left, bisect_right
 from zipfile import BadZipFile, ZipFile
 from vix30.files import write_chain_csv
 from vix30.markets import CHAIN_FIELDS as HEADER
+from vix30.progress import detail
 from vix30.sources import sse as disclosures
 from vix30.sources.sse import (ACTIONS_URL, LISTED, LISTING_DATES, PREINFO, RISK, RISK_SYMBOLS, SSE_QUERY, SYMBOL,
                                action_days, adjustment_cutoffs, as_date, contract_fields, nominal_expiry, sse)
@@ -43,8 +44,12 @@ def future_expiries(etf, months): return disclosures.future_expiries(etf, months
 def snapshots(etf, calendar, single_session, start, end):
     requested = calendar[bisect_left(calendar, ymd(start)):bisect_right(calendar, ymd(end))]
     if not requested: return [], {}, {}, {}
-    actions = action_days(requested[0], requested[-1]) if etf == '510050' else []
+    actions = []
+    if etf == '510050':
+        detail('读取东方财富分红和拆分记录')
+        actions = action_days(requested[0], requested[-1])
     plan = disclosures.plan_snapshots(calendar, requested, single_session, actions)
+    detail(f'读取上交所披露，风险快照 {len(plan.risk)} 份，挂牌公告 {len(plan.listings)} 份')
     metadata, listings = disclosures.fetch_snapshots(etf, plan, risk=risk_snapshot, listings=expiry_day_listings)
     return requested, metadata, listings, adjustment_cutoffs(metadata, plan.actions)
 
@@ -66,12 +71,16 @@ def fetch_chain(etf, start, end, out, write_empty=True):
     path = CACHE / 'shqqday.zip'
     rows, zeros, accepted, requested, metadata, listings = [], 0, [], [], {}, {}
     if start <= end:
+        detail(f'读取通达信行情 {path.name}')
         _, (calendar, members, single) = archive_info(path, end, download, _calendar)
         requested, metadata, listings, cutoffs = snapshots(etf, calendar, single, start, end)
         if requested:
+            detail(f'核验 {len(requested)} 个交易日的标准合约和行情')
             with ZipFile(path) as archive:
                 rows, zeros, accepted = chain(etf, archive, calendar, members, requested, metadata, listings, cutoffs)
-    if accepted or write_empty: write_chain(out, rows)
+    if accepted or write_empty:
+        detail(f'写入期权链，行情 {len(rows)} 条')
+        write_chain(out, rows)
     return list(map(as_date, accepted)), len(rows), zeros, len(metadata), len(listings), list(map(as_date, requested))
 
 def write_chain(path, rows):

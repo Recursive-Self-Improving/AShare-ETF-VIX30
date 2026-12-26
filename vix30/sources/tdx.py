@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
 from ..files import temporary_output
+from ..progress import detail
 
 BAR = struct.Struct('<IffffIIf')  # Date, OHLC, volume, open interest, settlement.
 REFRESH_SECONDS = 1800
@@ -44,6 +45,7 @@ def _receive_zip(response, tmp):
 def download_zip(url, path, *, timeout):
     """Retry transient TDX ZIP and SZSE XLSX failures before replacing a good cache."""
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        detail(f'下载并校验 {path.name}（第 {attempt}/{DOWNLOAD_ATTEMPTS} 次）')
         try:
             with temporary_output(path) as tmp, urlopen(url, timeout=timeout) as response:
                 _receive_zip(response, tmp)

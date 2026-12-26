@@ -12,7 +12,7 @@ ENTRIES = (
     'vix30/reports/chart.css.in', 'vix30/__init__.py', 'vix30/calculations/__init__.py',
     'vix30/calculations/etf.py', 'vix30/calculations/ho.py', 'vix30/calculations/variance.py',
     'vix30/chains.py', 'vix30/files.py', 'vix30/history.py', 'vix30/markets.py', 'vix30/publication.py',
-    'vix30/references.py', 'vix30/reports/__init__.py', 'vix30/reports/charts.py',
+    'vix30/progress.py', 'vix30/references.py', 'vix30/reports/__init__.py', 'vix30/reports/charts.py',
     'vix30/reports/comparison.py', 'vix30/reports/ledgers.py', 'vix30/snapshots.py',
     'vix30/sources/__init__.py', 'vix30/sources/cffex.py', 'vix30/sources/shibor.py',
     'vix30/sources/sse.py', 'vix30/sources/sse_chain.py', 'vix30/sources/szse.py', 'vix30/sources/tdx.py',

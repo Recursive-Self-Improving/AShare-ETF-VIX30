@@ -3,6 +3,7 @@ import json, math
 from datetime import date
 from itertools import count
 from urllib.parse import urlencode
+from ..progress import detail
 
 RATES = 'https://datacenter-web.eastmoney.com/api/data/v1/get'
 
@@ -13,7 +14,9 @@ def rates_by_day(start, end, get):
                        f"(REPORT_DATE>='{start}')(REPORT_DATE<='{end}')",
              'sortColumns': 'REPORT_DATE', 'sortTypes': '-1', 'pageSize': 500, 'source': 'WEB', 'client': 'WEB'}
     rates = {}
+    pages = None
     for page in count(1):
+        detail(f'请求第 {page} 页' if pages is None else f'请求第 {page}/{pages} 页')
         payload = json.loads(get(RATES + '?' + urlencode(dict(query, pageNumber=page))))
         if not isinstance(payload, dict): raise ValueError('Shibor 响应不是 JSON 对象')
         result, success, code = payload.get('result'), payload.get('success'), payload.get('code')

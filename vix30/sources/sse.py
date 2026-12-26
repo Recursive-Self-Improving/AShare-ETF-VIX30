@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from ..files import temporary_output
 from ..markets import ETFS
+from ..progress import detail
 from .tdx import as_date as from_stamp, stamp as ymd
 
 SSE_QUERY = 'https://query.sse.com.cn/commonQuery.do?'
@@ -191,15 +192,23 @@ def plan_snapshots(calendar, requested, single_session, ex_dates):
     return SnapshotPlan(sorted(map(as_date, selected)), sorted(map(as_date, listings)), actions, fallback)
 
 def fetch_snapshots(etf, plan, *, risk, listings):
-    def available(fetch, days):
+    def available(fetch, days, label):
         def read(day):
             try:
                 return fetch(etf, day)
             except (OSError, ValueError) as error:
                 print(f'Skipping unavailable SSE metadata for {day}: {error}', file=sys.stderr)
-        return {day: result for day, result in zip(days, pool.map(read, days)) if result is not None}
+        # Report the date on the caller thread before waiting for its ordered result.
+        results = pool.map(read, days)
+        releases = {}
+        for i, day in enumerate(days, 1):
+            detail(f'读取上交所{label} {i}/{len(days)}（{day}）', periodic_only=True)
+            result = next(results)
+            if result is not None: releases[day] = result
+        return releases
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        metadata = available(risk, plan.risk)
-        metadata.update(available(risk, sorted(prev for d, prev in plan.fallback.items() if d not in metadata)))
-        return metadata, available(listings, plan.listings)
+        metadata = available(risk, plan.risk, '风险快照')
+        fallback = sorted(prev for d, prev in plan.fallback.items() if d not in metadata)
+        metadata.update(available(risk, fallback, '备用风险快照'))
+        return metadata, available(listings, plan.listings, '挂牌公告')

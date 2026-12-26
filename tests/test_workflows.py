@@ -32,13 +32,14 @@ class PublicationTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.stage = self.root / 'staging'
         self.stage.mkdir()
+        self.output = io.StringIO()
         self.errors = io.StringIO()
         contexts = ExitStack()
         self.addCleanup(contexts.close)
         contexts.enter_context(patch.object(updater, 'ROOT', self.root))
         # Exercise the real bundle and installation steps without copying runtime sources.
         contexts.enter_context(patch.object(updater, 'SOURCES', ()))
-        contexts.enter_context(redirect_stdout(io.StringIO()))
+        contexts.enter_context(redirect_stdout(self.output))
         contexts.enter_context(redirect_stderr(self.errors))
 
     def update(self, rates, etfs, ho=()):
@@ -61,6 +62,9 @@ class PublicationTests(unittest.TestCase):
         ledger.write_text(old)
         self.assertEqual(self.update(lambda *_: {DAY: 2}, fetch), 1)
         self.assertIn('588000 未发布', self.errors.getvalue())
+        self.assertIn('更新未全部成功（588000）', self.errors.getvalue())
+        self.assertNotIn('588000 已暂存', self.output.getvalue())
+        self.assertIn('510050 已暂存 1 个交易日', self.output.getvalue())
         self.assertEqual(ledger.read_text(), old)
         self.assertFalse((self.root / '588000_chain.csv.gz').exists())
         self.assertTrue((self.root / '510050_chain.csv.gz').is_file())
@@ -84,6 +88,12 @@ class PublicationTests(unittest.TestCase):
     def test_no_rate_observations_means_no_download_or_publication(self):
         self.assertEqual(self.update(lambda *_: {}, AssertionError('unexpected fetch')), 0)
         self.assertEqual(list(self.root.iterdir()), [self.stage])
+
+    def test_failed_rate_feed_without_history_does_not_claim_an_empty_observation(self):
+        self.assertEqual(self.update(OSError('offline'), AssertionError('unexpected fetch')), 1)
+        self.assertIn('offline', self.errors.getvalue())
+        self.assertIn('没有可用的同日历史利率', self.errors.getvalue())
+        self.assertNotIn('区间内没有 1M Shibor 观测', self.output.getvalue())
 
     def test_invalid_fetch_does_not_leave_partial_ledger(self):
         temp = self.stage / 'market'

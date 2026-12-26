@@ -16,6 +16,7 @@ from vix30.calculations.etf import settlement_vix30 as _settlement_vix30
 from vix30.chains import chain_days, daily_rows, listed_strips, read_chain
 from vix30.files import sessions, storage_path, write_daily
 from vix30.markets import DAILY_FIELDS, ETFS, LISTING_DATES, chain_name, coverage_path, ledger_name
+from vix30.progress import detail
 
 __all__ = ['CLOSE', 'DAILY_FIELDS', 'LISTING_DATES', '_settlement_vix30', 'chain_days', 'coverage_path', 'estimate',
            'fetch_days', 'listed_strips', 'main', 'parity_forward', 'read_chain', 'sessions', 'strip_variance']
@@ -28,6 +29,7 @@ def fetch_days(etf, start, end, rates, chain_path):
     else:
         verified, *_, calendar = fetch_sse_etf.fetch_chain(etf, start, end, chain_path)
         days = calendar if ETFS[etf].include_unverified else verified
+    detail(f'计算 {len(days)} 个交易日的波动率')
     return list(daily_rows(etf, chain_path, start, end, rates, days, ordered=True))
 
 def main():

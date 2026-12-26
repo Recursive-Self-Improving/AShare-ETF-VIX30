@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
 from ..files import temporary_output
 from ..markets import HO_LISTED
+from ..progress import detail
 
 CFFEX = 'http://www.cffex.com.cn/sj'
 HO = re.compile(r'HO(\d{4})-([CP])-(\d+(?:\.\d+)?)')
@@ -94,7 +95,7 @@ def settlements(start, end, rates, cache, today, *, load_month, load_day):
     current = today.strftime('%Y%m')
     days = (start + timedelta(days=i) for i in range((end - start).days + 1))
     for ym, month in groupby((d for d in days if d.weekday() < 5), lambda d: d.strftime('%Y%m')):
-        LOG.info('HO %s：读取交易所结算及到期参数', ym)
+        detail(f'{ym} 读取交易所结算及到期参数')
         archive = None
         if ym < current or (cache / f'{ym}.zip').exists():
             try:
@@ -106,6 +107,7 @@ def settlements(start, end, rates, cache, today, *, load_month, load_day):
             for day in month:
                 known = f'{day:%Y%m%d}_1.csv' in members or (cache / f'settlement_{day:%Y%m%d}.csv').is_file()
                 if not known and rates.get(day) is None: continue
+                detail(f'读取 {day} 的结算及到期参数', periodic_only=True)
                 try:
                     books = load_day(day, cache, archive, today)
                 except (OSError, ValueError, csv.Error) as exc:

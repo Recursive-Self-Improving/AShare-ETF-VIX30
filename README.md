@@ -80,6 +80,11 @@ python3 update_vix30.py --start 2000-01-01   # 从可用的最早一日回填至
 # --start 和 --end 可以一起用，两端都包含
 ```
 
+更新日志行首的 `[分:秒]` 表示本次运行累计用时。每个市场暂存成功后会汇总交易日数、保留原值的天数和耗时。读取利率、处理各市场或生成报表和下载包时，每隔 30 秒显示一次当前操作和本阶段用时。等待下载期间也会输出。告警和错误立即写入标准错误流。
+
+- 用 `--progress-interval 60` 将间隔改为 60 秒，设为 `0` 只关闭定时提示。
+- 用 `-v` 或 `--verbose` 查看各步骤、HO 逐月明细和各市场的 `status` 计数。离线运行 `--from-chains` 时也能调整间隔和查看重算、发布步骤。
+
 按品种、交易日合并；同日重算不重复，不用新切片覆盖整段历史。对照表取三个 ETF 各自交易日的并集，没有任何估计值的日期不写入 CSV。分市场 `*_vix30_daily.csv` 保留诊断行、所用期限/执行价数；图表相应断线。创业板的 `missing_in_used_terms` 为所用期限中挂牌数减有收盘价的标准合约数（含实值合约），空白表示未核对，不代表 0。上游晚发可用日期范围重取；成功时同步更新 ETF 原始标准化链、两份图表和本地 `etf_volatility_bundle.zip`。
 
 若创业板更新报 ZIP 错误，先看日志中的文件名。通达信行情包是 `szqqday.zip`，深交所调整表 `adjustments-日期.xlsx` 和挂牌表 `listings-日期.xlsx` 也采用 ZIP 格式。三者默认缓存在 `~/.cache/szse-option-159915/`，设置了 `XDG_CACHE_HOME` 时以该目录为缓存根目录。下载不完整或校验失败时最多重试两次，失败的临时文件不会替换原缓存。可直接用 `--end` 重取缺失那天，无需清空缓存。
@@ -107,6 +112,7 @@ Pages 根路径展示三只 ETF 的新旧对照三图，不含论坛原始行情
 | 单期限方差、固定 30 天插值 | `calculations/variance.py`。该层只接受价格、期限和利率 |
 | ETF 收盘估计、旧版结算指标和 HO | `calculations/etf.py`、`calculations/ho.py`。同步盘口取价与采样 OHLC 在 `snapshots.py` |
 | 期权链解析、交易日合并和历史保护 | `chains.py` 组装当日数据，`history.py` 接受或拒绝整日更新，`files.py` 读写 CSV 和压缩文件 |
+| 更新日志 | `progress.py` 控制定时提示和详细输出，`update_vix30.py` 划分运行阶段 |
 | 公开报表、图表和离线 ZIP | `reports/ledgers.py`、`reports/charts.py`、`reports/chart.css.in`、根目录 `vix_chart.js` 和 `publication.py` |
 | 论坛资料解析、误差统计和本地图 | `references.py`、`reports/comparison.py`，只由 `qvix_compare.py` 使用 |
 
